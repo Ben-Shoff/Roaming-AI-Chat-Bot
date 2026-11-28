@@ -102,7 +102,9 @@ ROAM_NAV_LLM_TIMEOUT = 15.0    # seconds before a hung navigation LLM call is ab
 # Its value is in millimetres (a robot parked ~2.9 m from a wall reads ~2870).
 ROAM_LASER_TOPIC     = "/SmartDashboard/LaserCAN Distance"
 ROAM_LASER_TO_M      = 0.001   # sensor units -> metres
-ROAM_LASER_STOP_M    = 0.5     # forward moves are refused / cut short when something is this close ahead
+ROAM_LASER_STOP_M    = 1.0     # forward moves are refused / cut short when something is this close ahead
+ROAM_LASER_STALE_SEC = 1.5     # a reading unchanged this long = nothing in range (see _front_distance_m)
+ROAM_LASER_FAR_M     = 2.0     # what "nothing in range" is described as: more than ~2-3 m
 # WPILib's standard driver-station state bitmask, published by every robot.
 ROAM_DS_CONTROL_TOPIC = "/FMSInfo/FMSControlData"
 # Pigeon 2 gyro, as logged by the robot's AdvantageKit. The *Position topics
@@ -111,7 +113,6 @@ ROAM_DS_CONTROL_TOPIC = "/FMSInfo/FMSControlData"
 ROAM_GYRO_PREFIX     = "/AdvantageKit/Subsystem/Swerve/Pigeon2/Inputs/"
 ROAM_GYRO_TILT_WARN_DEG = 5.0  # pitch/roll beyond this is called out to the navigator
 ROAM_NAV_HISTORY_LEN = 15      # recent navigation steps shown back to the explore LLM
-ROAM_NAV_CELL_M      = 1.0     # grid cell size (m) for tracking which areas were visited
 TOOLS = [
     {
         "type": "function",
@@ -279,6 +280,27 @@ _NAV_DRIVE_ROBOT_TOOL["function"]["description"] += (
     "stops the robot and greets them. To stay still for any other reason "
     "(an obstacle, a blocked view, being unsure), use stop instead."
 )
+# The navigator is forced to make a tool call (tool_choice="required"), which
+# also stops it writing any text — so its look at the scene has to happen
+# inside the call. "observation" is listed first and required, so the model
+# describes what it sees before it picks a direction; it's logged and kept in
+# the navigation memory.
+_nav_params = _NAV_DRIVE_ROBOT_TOOL["function"]["parameters"]
+_nav_params["properties"] = {
+    "observation": {
+        "type": "string",
+        "description": (
+            "Fill this in FIRST, starting with the cameras. Describe what the "
+            "camera views show ahead and around you (open floor, obstacles and "
+            "how close they look, people) — the cameras decide whether the path "
+            "is clear. Then say whether the laser and gyro agree, and why the "
+            "move you're about to choose is the safe and best one. One to three "
+            "sentences."
+        ),
+    },
+    **_nav_params["properties"],
+}
+_nav_params["required"] = ["observation", "direction"]
 # Used for the focused per-step navigation decision while exploring.
 ROAM_NAV_TOOLS = [_NAV_DRIVE_ROBOT_TOOL]
 # Lets the chat LLM answer questions about the front laser (the navigator gets
@@ -322,16 +344,26 @@ ROAM_CHAT_TOOLS = TOOLS + [DRIVE_ROBOT_TOOL, READ_DISTANCE_SENSOR_TOOL, READ_GYR
 _EXPLORE_SYSTEM_PROMPT = (
     "You are the autonomous navigation module for a mobile robot on a swerve "
     "drive base. Your only useful output is a single drive_robot tool call. "
-    "But quickly explain your logic for debugging. "
-    "Explore the surroundings — vary your path with turns as well "
-    "as straight moves rather than only ever moving in a straight line, and "
-    "periodically turn to check what's around you. "
-    "Whenever you turn — to look around or to find a clear path — pick ONE "
-    "direction, left or right, and keep turning that same way, step by step, "
-    "until the way ahead is clear, then move forward. Never alternate left "
-    "and right: that just wiggles in place without ever seeing anything new. "
-    "Each request tells you your current turn scan; the other turn direction "
-    "isn't available until you've moved forward. "
+    "The cameras are your PRIMARY sensor: every decision must be based on "
+    "what the camera views show, and a move is only safe if the cameras show a "
+    "clear path for it. The laser and gyro are supporting information — they "
+    "never make a move safe on their own. "
+    "Always look carefully at the camera views before deciding. Put your "
+    "description of the scene and your reasoning in the call's observation "
+    "field — that's where it's logged — and make the call with the "
+    "drive_robot tool itself; never just write the call out as text, because "
+    "text is not a command and the robot won't move. "
+    "Explore by moving FORWARD whenever the cameras show a clear path ahead. "
+    "Forward is your default: only turn when forward is obstructed — the "
+    "cameras show something in your path, or the laser shows less than "
+    f"{ROAM_LASER_STOP_M:.0f} m ahead (forward is refused then anyway). Don't turn just "
+    "to look around or to vary your route. "
+    "When forward is obstructed, pick ONE direction, left or right, and keep "
+    "turning that same way, step by step, until the way ahead is clear, then "
+    "move forward. Never alternate left and right: that just wiggles in place "
+    "without ever seeing anything new. Each request tells you your current "
+    "turn scan; the other turn direction isn't available until you've moved "
+    "forward. "
     "If you see a person, "
     "hold position nearby so they have the chance to talk to you — do this "
     "with direction wait_for_person, which also greets them. Only use "
@@ -339,24 +371,23 @@ _EXPLORE_SYSTEM_PROMPT = (
     "(an obstacle, a blocked or unclear view), use stop or turn away instead. "
     "You may be shown more than one camera view at once, each labeled with which camera it's from. Only trust a label that states an actual direction (front/left/right or a degree offset) — a label that says the direction is unknown just means that camera hasn't been mapped to a direction yet, so judge your surroundings from the image content itself rather than assuming which way it's pointed. "
     "Never run into objects. A single move command moves about one meter. "
-    "Each request also includes your estimated position, the grid cells you "
-    "have already visited, and your recent moves with what you saw. Use them "
-    "to head toward places you haven't been yet, and avoid repeating the same "
-    "moves or going back over areas you've already explored. The position is "
-    "a rough dead-reckoning estimate that drifts over time, so always trust the "
-    "cameras over it when it comes to obstacles. "
-    "You also get a front laser reading: the exact distance to whatever is "
-    "straight ahead, along a narrow beam. Trust it for what's directly in "
-    "front of you, but it can miss things off to the sides, low down, or thin "
-    f"— check the cameras for those. Forward is refused under {ROAM_LASER_STOP_M} m "
-    "and a forward move stops early if anything gets that close, so when the "
-    "laser shows less than about 1.5 m ahead, a full one-meter move won't fit: "
-    "prefer turning toward open space. "
+    "Each request also includes your heading and your recent moves with what "
+    "you saw — use them to avoid repeating the same moves. "
+    "You also get a front laser reading: the distance to whatever its narrow "
+    "beam hits straight ahead. It's precise for that one point, but it misses "
+    "anything off to the sides, low down, thin, or see-through, so it can "
+    "only ever confirm what the cameras show — never replace them. When it "
+    "says nothing is in range, that only means the beam isn't hitting "
+    f"anything within about {ROAM_LASER_FAR_M:.0f}-3 m: the laser reports clear, "
+    "but the path is only safe if the cameras also show it's clear. If the "
+    "cameras show an obstacle the laser doesn't, trust the cameras. "
+    f"Forward is refused under {ROAM_LASER_STOP_M} m and a forward move stops "
+    "early if anything gets that close, so a short forward move near an "
+    "obstacle is still fine — it just stops before it. "
     "The robot also has a gyro. When it's reporting, your heading comes from it "
-    "and is accurate (only the distance part of your position drifts), and each "
-    "turn's result says how many degrees the gyro actually measured — turns "
-    "often come up short, so use the measured amount, not the requested one, "
-    "when working out which way you're facing."
+    "and is accurate, and each turn's result says how many degrees the gyro "
+    "actually measured — turns often come up short, so use the measured amount, "
+    "not the requested one, when working out which way you're facing."
 )
 
 # ── Personalities ─────────────────────────────────────────────────────────────
@@ -1260,22 +1291,56 @@ def _robot_drive_block() -> Optional[str]:
     return None
 
 
+# time.monotonic() of the last time the laser value changed (see
+# _front_distance_m); None until the first value arrives.
+_laser_last_change: Optional[float] = None
+
+
 def _front_distance_m() -> Optional[float]:
     """Distance in metres to whatever is straight ahead, from the robot's
-    front LaserCAN, or None if there's no usable reading (not connected to
-    the robot, never published, or a non-positive value). Callers treat
-    None as "can't see ahead" — forward moves fail safe rather than drive
-    blind."""
+    front LaserCAN:
+      - a number: a live reading;
+      - math.inf: nothing in range — the reading has gone stale or is
+        non-positive (see below). Treated as open space: something unknown,
+        more than about 2-3 m away, so forward is allowed;
+      - None: no reading at all (not connected, or never published).
+        Forward is refused — the sensor may not even be there.
+
+    NT only delivers a value when it changes, and a live LaserCAN reading
+    always jitters by a few millimetres several times a second. So a value
+    that hasn't changed for ROAM_LASER_STALE_SEC means the robot stopped
+    updating it — which is what happens when nothing is within range."""
+    import math
+    global _laser_last_change
     try:
         nt = _init_networktables()
     except Exception:
         return None
     if not nt["inst"].isConnected():
         return None
+    if nt["laser"].readQueue():          # any change since we last looked
+        _laser_last_change = time.monotonic()
     v = nt["laser"].get()
-    if v != v or v <= 0:   # NaN (never published) or invalid
+    if v != v:                           # NaN: never published
         return None
+    if v <= 0:                           # out-of-range / invalid marker
+        return math.inf
+    if _laser_last_change is None or time.monotonic() - _laser_last_change > ROAM_LASER_STALE_SEC:
+        return math.inf
     return v * ROAM_LASER_TO_M
+
+
+def _laser_text(d: Optional[float]) -> str:
+    """How a laser reading is described to the LLMs."""
+    import math
+    if d is None:
+        return "Front laser: no reading — forward moves will be refused until it reports."
+    if math.isinf(d):
+        return (f"Front laser: nothing in range — its narrow beam straight ahead isn't "
+                f"hitting anything within about {ROAM_LASER_FAR_M:.0f}-3 m. That only "
+                "means the laser itself reports clear; it does NOT mean the path is "
+                "safe. Check the camera views for anything the beam misses.")
+    return f"Front laser: {d:.2f} m to the nearest thing straight ahead."
 
 
 def _gyro() -> Optional[dict]:
@@ -1325,6 +1390,11 @@ def _tool_read_distance_sensor() -> str:
         if not _robot_connected():
             return f"Can't read the distance sensor: not connected to the robot ({ROBOT_NT_HOST})."
         return "The front distance sensor isn't giving a reading right now."
+    import math
+    if math.isinf(d):
+        return (f"The front laser has nothing in range: its narrow beam straight ahead "
+                f"isn't hitting anything within about {ROAM_LASER_FAR_M:.0f} to 3 meters. "
+                "It can still miss things off to the sides, low down, or thin.")
     return (f"The front laser reads {d:.2f} meters ({d * 100:.0f} cm, "
             f"{d * 3.28084:.1f} feet) to the nearest thing straight ahead.")
 
@@ -1348,27 +1418,20 @@ _TURN_DEGREE_CHOICES = (30, 45, 90)
 
 # ── Navigation memory ──────────────────────────────────────────────────────────
 # Each _roam_navigate_step call is otherwise a fresh, stateless LLM request, so
-# without this the explorer has no idea where it has been and happily repeats
+# without this the explorer has no idea what it just did and happily repeats
 # the same moves. Rather than resending old camera images (expensive, and slow
 # on every navigation call), it keeps a compact text memory instead:
-#   - _nav_pose: a dead-reckoned (x, y, heading) estimate built from every
-#     completed drive_robot command — open-loop, so it drifts with wheel slip
-#     and battery voltage, but good enough to tell "been here" from "new area".
-#   - _nav_visits: how many times each ROAM_NAV_CELL_M grid cell was entered.
+#   - _nav_pose: the heading — from the gyro when it's reporting, otherwise
+#     summed from commanded turns.
 #   - _nav_history: the last ROAM_NAV_HISTORY_LEN navigation decisions, each
 #     with what the model said it saw and what it did.
-# Origin (0, 0) heading 0 is wherever the robot was when this process started;
-# +x is that starting forward direction, +y is to its left, heading is CCW+.
+# There's deliberately no x/y position or visited-area grid: dead-reckoning
+# distance from open-loop commands drifted too far to be trusted.
 # Lives for the whole process, across conversations — the robot is still in
 # the same place after someone finishes talking to it.
 _nav_lock    = threading.Lock()
-_nav_pose    = {"x": 0.0, "y": 0.0, "heading": 0.0}   # metres, metres, radians
-_nav_visits: dict[tuple[int, int], int] = {(0, 0): 1}
+_nav_pose    = {"heading": 0.0}   # radians, CCW+
 _nav_history: "collections.deque[dict]" = collections.deque(maxlen=ROAM_NAV_HISTORY_LEN)
-
-
-def _nav_cell(x: float, y: float) -> tuple[int, int]:
-    return round(x / ROAM_NAV_CELL_M), round(y / ROAM_NAV_CELL_M)
 
 
 # Turn-scan commitment. Left to itself the navigator tends to wiggle —
@@ -1412,76 +1475,37 @@ def _nav_sync_heading() -> None:
             _nav_pose["heading"] = _wrap_rad(g["yaw"])
 
 
-def _nav_record_motion(dx: float, dy: float, dtheta: float) -> None:
-    """Fold one completed robot-relative motion (metres forward, metres left,
-    radians CCW) into the dead-reckoned pose, and count the grid cell it ends
-    in as visited if that's a different cell from where it started.
-
-    When the gyro is available the heading comes from it rather than from
-    adding up commanded turns — those are open-loop and often fall well
-    short, which was the biggest source of drift. Distance is still
-    dead-reckoned from the command, but along the gyro's heading."""
-    import math
+def _nav_record_turn(dtheta: float) -> None:
+    """Add a commanded turn (radians CCW) to the heading. Only a fallback:
+    when the gyro is reporting, _nav_sync_heading() replaces it with the
+    measured heading right afterwards."""
     with _nav_lock:
-        h = _nav_pose["heading"]
-        before = _nav_cell(_nav_pose["x"], _nav_pose["y"])
-        _nav_pose["x"] += dx * math.cos(h) - dy * math.sin(h)
-        _nav_pose["y"] += dx * math.sin(h) + dy * math.cos(h)
-        _nav_pose["heading"] = _wrap_rad(h + dtheta)
-        after = _nav_cell(_nav_pose["x"], _nav_pose["y"])
-        if after != before:
-            _nav_visits[after] = _nav_visits.get(after, 0) + 1
+        _nav_pose["heading"] = _wrap_rad(_nav_pose["heading"] + dtheta)
 
 
 def _nav_pose_text(pose: dict) -> str:
     import math
-    return (f"({pose['x']:.1f}, {pose['y']:.1f}) m, "
-            f"heading {math.degrees(pose['heading']):.0f} deg")
+    return f"heading {math.degrees(pose['heading']):.0f} deg"
 
 
 def _nav_memory_text() -> str:
     """Render the navigation memory as the text block sent with each
     navigation request (see _roam_navigate_step)."""
-    import math
     with _nav_lock:
         pose    = dict(_nav_pose)
-        visits  = dict(_nav_visits)
         history = list(_nav_history)
 
     lines = [
-        "Navigation memory (position is a rough dead-reckoning estimate with its "
-        "origin where you started; heading is counter-clockwise, and is the same "
-        "as the gyro heading when the gyro is reporting — +x is gyro heading 0, "
-        "+y is gyro heading 90).",
-        f"Current estimated position: {_nav_pose_text(pose)}.",
+        "Navigation memory (heading is counter-clockwise, and is the gyro heading "
+        "when the gyro is reporting).",
+        f"Current {_nav_pose_text(pose)}.",
     ]
-
-    # Which neighbouring cells are unexplored, relative to the current heading,
-    # so the model doesn't have to do the coordinate math itself.
-    cx, cy = _nav_cell(pose["x"], pose["y"])
-    h = pose["heading"]
-    around = []
-    for name, rel in (("ahead", 0.0), ("to your left", 90.0),
-                      ("to your right", -90.0), ("behind you", 180.0)):
-        a = h + math.radians(rel)
-        cell = (cx + round(math.cos(a)), cy + round(math.sin(a)))
-        n = visits.get(cell, 0)
-        around.append(f"{name}: {'unvisited' if n == 0 else f'visited {n}x'}")
-    lines.append("Neighbouring cells — " + ", ".join(around) + ".")
-
-    most = sorted(visits.items(), key=lambda kv: -kv[1])[:40]
-    lines.append(
-        f"Visited {len(visits)} cell(s) of {ROAM_NAV_CELL_M:g} m so far; "
-        "most-visited (x, y)=times: "
-        + ", ".join(f"({x}, {y})={n}" for (x, y), n in most) + "."
-    )
-
     if history:
         now = time.time()
         lines.append("Recent moves, oldest first:")
         for i, h_ in enumerate(history, 1):
             lines.append(
-                f"  {i}. {now - h_['t']:.0f}s ago at {_nav_pose_text(h_['pose'])}: "
+                f"  {i}. {now - h_['t']:.0f}s ago, {_nav_pose_text(h_['pose'])}: "
                 f"you saw/thought: \"{h_['note']}\" -> {h_['action']} -> {h_['result']}"
             )
     else:
@@ -1604,7 +1628,7 @@ def _tool_drive_robot(
         elapsed += ROAM_CMD_REFRESH_SEC
 
     _publish(0.0, 0.0, 0.0)   # don't keep moving once this call returns
-    _nav_record_motion(vx * elapsed, vy * elapsed, omega * elapsed)
+    _nav_record_turn(omega * elapsed)
     _nav_sync_heading()   # replace the commanded turn with what actually happened
     if block:
         return f"Stopped after {elapsed:.1f}s of '{direction}': {block}."
@@ -2928,6 +2952,49 @@ def _person_visible(client: OpenAI) -> bool:
         return False
 
 
+_DRIVE_DIRECTION_NAMES = ("forward", "rotate_left", "rotate_right", "stop", "wait_for_person")
+_TEXT_DIRECTION_RE = re.compile(
+    r"""["']?direction["']?\s*[:=]\s*["']?(%s)\b""" % "|".join(_DRIVE_DIRECTION_NAMES))
+_TEXT_DEGREES_RE = re.compile(r"""["']?degrees["']?\s*[:=]\s*["']?(\d+)""")
+
+
+def _drive_calls(msg) -> list[dict]:
+    """The drive_robot arguments in an LLM reply, in order.
+
+    Normally these come from real tool calls. But the model sometimes writes
+    the call out as text instead — 'drive_robot(direction="forward")', or a
+    raw {"name": "drive_robot", "arguments": {...}} block the server didn't
+    parse — and that used to be silently ignored, leaving the robot sitting
+    still. So when there are no real tool calls, the reply text is searched
+    for one, and the last one written is used (it's the model's final
+    answer, after any reasoning that mentions other options)."""
+    import json as _json
+    calls = []
+    for tc in (msg.tool_calls or []):
+        if tc.function.name != "drive_robot":
+            continue
+        try:
+            calls.append(_json.loads(tc.function.arguments))
+        except Exception:
+            calls.append({})
+    if calls:
+        return calls
+    text = _strip_think(msg.content or "")
+    if "drive_robot" not in text and "direction" not in text:
+        return []
+    found = list(_TEXT_DIRECTION_RE.finditer(text))
+    if not found:
+        return []
+    last = found[-1]
+    args = {"direction": last.group(1)}
+    # degrees may come before or after direction within the same call.
+    deg = _TEXT_DEGREES_RE.search(text[max(0, last.start() - 80): last.end() + 80])
+    if deg and int(deg.group(1)) in _TURN_DEGREE_CHOICES:
+        args["degrees"] = int(deg.group(1))
+    print(f"[Recovered drive_robot call written as text: {args}]", flush=True)
+    return [args]
+
+
 def _sensor_snapshot() -> Optional[tuple[list, str]]:
     """Capture everything a driving decision must see, all at once: a fresh
     image from every camera, the front laser distance, and the gyro. Returns
@@ -2948,9 +3015,14 @@ def _sensor_snapshot() -> Optional[tuple[list, str]]:
     labels = ", ".join(_camera_label(idx) for idx, _, _ in frames)
 
     ahead = _front_distance_m()
-    laser = (f"Front laser: {ahead:.2f} m to the nearest thing straight ahead."
-             if ahead is not None else
-             "Front laser: no reading right now — forward moves will be refused until it reports.")
+    laser = _laser_text(ahead)
+    # Logged on every decision so the debug page shows what the LLM was told.
+    if ahead is None:
+        print("[Laser: no reading]", flush=True)
+    elif math.isinf(ahead):
+        print("[Laser: nothing in range (stale or out of range) — laser reports clear; camera decides]", flush=True)
+    else:
+        print(f"[Laser: {ahead:.2f} m]", flush=True)
 
     g = _gyro()
     if g is None:
@@ -3024,13 +3096,7 @@ def _drive_with_sensor_check(
     except Exception as exc:
         return f"Didn't move: the pre-move sensor check failed ({exc})."
     msg = resp.choices[0].message
-    for tc in (msg.tool_calls or []):
-        if tc.function.name != "drive_robot":
-            continue
-        try:
-            final = _json.loads(tc.function.arguments)
-        except Exception:
-            final = {}
+    for final in _drive_calls(msg)[:1]:
         print(f"[Chat drive after sensor check: drive_robot({final})]", flush=True)
         result = _tool_drive_robot(final.get("direction", "stop"), final.get("degrees"))
         changed = "" if final == args else f" (changed the move to {_json.dumps(final)})"
@@ -3039,6 +3105,12 @@ def _drive_with_sensor_check(
     print(f"[Chat drive cancelled after sensor check] {reason}", flush=True)
     return ("Didn't move: after checking the camera, gyro and laser, decided not to."
             + (f" {reason}" if reason else ""))
+
+
+# "required" makes the server return a real tool call every step instead of
+# letting the model reply with text; downgraded to "auto" automatically if the
+# server doesn't support it (see the except in _roam_navigate_step).
+_nav_tool_choice = "required"
 
 
 def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
@@ -3071,9 +3143,8 @@ def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
     chatbot's personality prompt — and only exposes ROAM_NAV_TOOLS (just
     drive_robot), so this cheap, frequent decision is never diluted by
     conversational context. Each request also carries the navigation memory
-    (see _nav_memory_text) — estimated position, visited grid cells, and the
-    last few decisions — so the model can steer toward unexplored areas
-    instead of repeating itself. If the model doesn't return a tool call (e.g.
+    (see _nav_memory_text) — heading and the last few decisions — so the
+    model doesn't repeat itself. If the model doesn't return a tool call (e.g.
     the backend doesn't support forcing one), the robot simply stays put
     for this cycle, which is the safe failure mode.
 
@@ -3082,6 +3153,7 @@ def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
     Only the first drive_robot call in a reply is carried out — a second one
     would be acting on an image taken before the first move.
     """
+    global _nav_tool_choice
     snap = _sensor_snapshot()
     if snap is None:
         return False
@@ -3107,33 +3179,32 @@ def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
                     *image_content,
                     {"type": "text", "text": (
                         f"{memory}\n\n{sensors}\n\n{_nav_scan_text()}\n\n"
-                        "Make ONE drive_robot call."
+                        "Make ONE drive_robot call, using the tool."
                     )},
                 ]},
             ],
             tools=tools,
-            tool_choice="auto",
+            tool_choice=_nav_tool_choice,
             max_tokens=1000,
             timeout=ROAM_NAV_LLM_TIMEOUT,
             extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
         msg = resp.choices[0].message
-        print(msg.content)
-        note = re.sub(r"\s+", " ", _strip_think(msg.content or "")).strip()[:200] or "(no comment)"
-        import json as _json
+        text = re.sub(r"\s+", " ", _strip_think(msg.content or "")).strip()
+        if text:
+            print(text, flush=True)
+        note = text[:200] or "(no comment)"
         acted = False
-        for tc in (msg.tool_calls or []):
-            if tc.function.name != "drive_robot":
-                continue
-            try:
-                args = _json.loads(tc.function.arguments)
-            except Exception:
-                args = {}
+        for args in _drive_calls(msg):
             if paused():
                 # A conversation started while the LLM was deciding — drop
                 # the stale decision; the person owns the robot now.
                 print("[Explore: conversation started, discarding move]", flush=True)
                 return False
+            observation = re.sub(r"\s+", " ", str(args.pop("observation", "") or "")).strip()
+            if observation:
+                print(f"[Explore sees: {observation}]", flush=True)
+                note = observation[:300]
             print(f"[Explore: drive_robot({args})]", flush=True)
             direction = args.get("direction", "stop")
             saw_person = direction == "wait_for_person"
@@ -3192,6 +3263,12 @@ def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
                 })
     except Exception as exc:
         print(f"[_roam_navigate_step error] {exc}", file=sys.stderr)
+        # An older vLLM may not support tool_choice="required" and reject
+        # every request — fall back to "auto" (the text-call recovery in
+        # _drive_calls still applies) rather than never moving again.
+        if _nav_tool_choice == "required" and "tool_choice" in str(exc).lower():
+            _nav_tool_choice = "auto"
+            print("[Explore: server rejected tool_choice=required — using auto]", flush=True)
     return False
 
 
