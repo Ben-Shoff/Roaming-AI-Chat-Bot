@@ -53,7 +53,9 @@ def _find_llm_url() -> str:
             return url[: -len("models")]   # strip /models, keep trailing /
         except Exception:
             pass
-    return "http://localhost:8000/v1/models"
+    # Neither answered — usually vLLM on the Spark is still loading. Return the
+    # base URL (not the /models probe URL), so calls work once it's up.
+    return "http://localhost:8000/v1/"
 
 LLM_BASE_URL     = _find_llm_url()
 LLM_MODEL        = "Qwen/Qwen3.6-35B-A3B-FP8"
@@ -103,6 +105,11 @@ ROAM_LASER_TO_M      = 0.001   # sensor units -> metres
 ROAM_LASER_STOP_M    = 0.5     # forward moves are refused / cut short when something is this close ahead
 # WPILib's standard driver-station state bitmask, published by every robot.
 ROAM_DS_CONTROL_TOPIC = "/FMSInfo/FMSControlData"
+# Pigeon 2 gyro, as logged by the robot's AdvantageKit. The *Position topics
+# are WPILib Rotation2d structs: one little-endian double, in radians. Yaw is
+# counter-clockwise positive, the same convention as the navigation pose.
+ROAM_GYRO_PREFIX     = "/AdvantageKit/Subsystem/Swerve/Pigeon2/Inputs/"
+ROAM_GYRO_TILT_WARN_DEG = 5.0  # pitch/roll beyond this is called out to the navigator
 ROAM_NAV_HISTORY_LEN = 15      # recent navigation steps shown back to the explore LLM
 ROAM_NAV_CELL_M      = 1.0     # grid cell size (m) for tracking which areas were visited
 TOOLS = [
@@ -290,8 +297,22 @@ READ_DISTANCE_SENSOR_TOOL = {
         "parameters": {"type": "object", "properties": {}},
     },
 }
+READ_GYRO_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read_gyro",
+        "description": (
+            "Read the robot's gyro: which way it's facing (heading in degrees, "
+            "counter-clockwise positive from where the gyro was last zeroed), "
+            "how fast it's turning, and its pitch and roll (tilt). Use when "
+            "someone asks which way you're facing, how far you've turned, or "
+            "whether you're level."
+        ),
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
 # Used during a conversation so a person can ask Sparky to move while chatting.
-ROAM_CHAT_TOOLS = TOOLS + [DRIVE_ROBOT_TOOL, READ_DISTANCE_SENSOR_TOOL]
+ROAM_CHAT_TOOLS = TOOLS + [DRIVE_ROBOT_TOOL, READ_DISTANCE_SENSOR_TOOL, READ_GYRO_TOOL]
 
 # Dedicated, minimal system prompt for the background exploration thread
 # (see _roam_navigate_step) — deliberately kept separate from the chatbot's
@@ -304,7 +325,14 @@ _EXPLORE_SYSTEM_PROMPT = (
     "But quickly explain your logic for debugging. "
     "Explore the surroundings — vary your path with turns as well "
     "as straight moves rather than only ever moving in a straight line, and "
-    "periodically turn to check what's around you. If you see a person, "
+    "periodically turn to check what's around you. "
+    "Whenever you turn — to look around or to find a clear path — pick ONE "
+    "direction, left or right, and keep turning that same way, step by step, "
+    "until the way ahead is clear, then move forward. Never alternate left "
+    "and right: that just wiggles in place without ever seeing anything new. "
+    "Each request tells you your current turn scan; the other turn direction "
+    "isn't available until you've moved forward. "
+    "If you see a person, "
     "hold position nearby so they have the chance to talk to you — do this "
     "with direction wait_for_person, which also greets them. Only use "
     "wait_for_person for an actual person; if you just need to stay still "
@@ -323,7 +351,12 @@ _EXPLORE_SYSTEM_PROMPT = (
     f"— check the cameras for those. Forward is refused under {ROAM_LASER_STOP_M} m "
     "and a forward move stops early if anything gets that close, so when the "
     "laser shows less than about 1.5 m ahead, a full one-meter move won't fit: "
-    "prefer turning toward open space."
+    "prefer turning toward open space. "
+    "The robot also has a gyro. When it's reporting, your heading comes from it "
+    "and is accurate (only the distance part of your position drifts), and each "
+    "turn's result says how many degrees the gyro actually measured — turns "
+    "often come up short, so use the measured amount, not the requested one, "
+    "when working out which way you're facing."
 )
 
 # ── Personalities ─────────────────────────────────────────────────────────────
@@ -338,7 +371,7 @@ _BASE_PROMPT = (
     "You are mounted on a moving swerve drive base. Exploring the surroundings and finding people is handled entirely by a separate, independent part of the system — not by you — so you never need to think about exploring, patrolling, or looking for people. "
     "You are brought into a conversation either when someone says 'hey sparky', or when that separate part of the system has stopped near a person and already greeted them for you. Don't greet people again or start talking to anyone unprompted; just respond to what they say. "
     "During a conversation you may use the drive_robot tool, but only if the person you're talking to explicitly asks you to move, turn, follow them, or reposition — never use it on your own initiative. "
-    "When you're on the robot you also have a laser distance sensor on your front: use the read_distance_sensor tool, if it's available, whenever someone asks how far away something ahead of you is or about the sensor. "
+    "When you're on the robot you also have a laser distance sensor on your front: use the read_distance_sensor tool, if it's available, whenever someone asks how far away something ahead of you is or about the sensor. You also have a gyro: use the read_gyro tool, if it's available, when someone asks which way you're facing, how far you turned, or whether you're level. "
     "Always prioritize using a tool when it would be helpful, even if the user does not ask specifically for the tool. "
     "You have no internet access. For questions about recent events or anything after your training data, use search_wikipedia if it might help, and otherwise say you don't have up-to-date information rather than guessing. "
     # Filled in when the program starts, rather than hard-coded, so it
@@ -1181,6 +1214,12 @@ def _init_networktables() -> dict:
     _nt_state["laser"] = inst.getDoubleTopic(ROAM_LASER_TOPIC).subscribe(float("nan"))
     # -1 default = "never received" (see _robot_drive_block).
     _nt_state["ds"]    = inst.getIntegerTopic(ROAM_DS_CONTROL_TOPIC).subscribe(-1)
+    for axis in ("Yaw", "Pitch", "Roll"):
+        _nt_state[f"gyro_{axis.lower()}"] = inst.getRawTopic(
+            ROAM_GYRO_PREFIX + f"{axis}Position").subscribe("struct:Rotation2d", b"")
+    _nt_state["gyro_rate"] = inst.getDoubleTopic(
+        ROAM_GYRO_PREFIX + "YawVelocityRadPerSec").subscribe(0.0)
+    _nt_state["gyro_ok"]   = inst.getBooleanTopic(ROAM_GYRO_PREFIX + "Connected").subscribe(False)
     return _nt_state
 
 
@@ -1239,6 +1278,47 @@ def _front_distance_m() -> Optional[float]:
     return v * ROAM_LASER_TO_M
 
 
+def _gyro() -> Optional[dict]:
+    """Current Pigeon 2 readings from the robot, or None if they aren't
+    available (not connected, gyro not responding, or nothing published
+    yet). Angles are in radians, counter-clockwise positive for yaw:
+    {"yaw", "pitch", "roll", "rate"} — rate is yaw rate in rad/s."""
+    import struct
+    try:
+        nt = _init_networktables()
+    except Exception:
+        return None
+    if not nt["inst"].isConnected() or not nt["gyro_ok"].get():
+        return None
+    out = {}
+    for axis in ("yaw", "pitch", "roll"):
+        raw = nt[f"gyro_{axis}"].get()
+        if len(raw) < 8:
+            return None
+        out[axis] = struct.unpack("<d", raw[:8])[0]
+    out["rate"] = nt["gyro_rate"].get()
+    return out
+
+
+def _wrap_rad(a: float) -> float:
+    import math
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def _tool_read_gyro() -> str:
+    import math
+    g = _gyro()
+    if g is None:
+        if not _robot_connected():
+            return f"Can't read the gyro: not connected to the robot ({ROBOT_NT_HOST})."
+        return "The gyro isn't reporting right now."
+    return (f"Gyro: heading {math.degrees(_wrap_rad(g['yaw'])):.0f} degrees "
+            "(counter-clockwise positive, 0 is where the gyro was last zeroed), "
+            f"turning at {math.degrees(g['rate']):.0f} degrees per second, "
+            f"pitch {math.degrees(g['pitch']):.1f} degrees, "
+            f"roll {math.degrees(g['roll']):.1f} degrees.")
+
+
 def _tool_read_distance_sensor() -> str:
     d = _front_distance_m()
     if d is None:
@@ -1291,17 +1371,63 @@ def _nav_cell(x: float, y: float) -> tuple[int, int]:
     return round(x / ROAM_NAV_CELL_M), round(y / ROAM_NAV_CELL_M)
 
 
+# Turn-scan commitment. Left to itself the navigator tends to wiggle —
+# right, left, right, left — looking for a clear path and never actually
+# sweeping its surroundings. So the first turn picks a direction, and every
+# turn after that goes the same way until the robot really moves forward
+# (or stops for a person). "deg" is how far it has turned during this scan,
+# measured by the gyro when it's available. Only touched by the explore
+# thread.
+_nav_scan: dict = {"dir": None, "deg": 0.0}
+
+
+def _nav_reset_scan() -> None:
+    _nav_scan["dir"] = None
+    _nav_scan["deg"] = 0.0
+
+
+def _nav_scan_text() -> str:
+    if _nav_scan["dir"] is None:
+        return ("Turn scan: not scanning. If you need to turn, choose left or right — "
+                "you'll then keep turning that same way until you move forward.")
+    way = "RIGHT" if _nav_scan["dir"] == "rotate_right" else "LEFT"
+    text = (f"Turn scan: you're turning {way} to find a clear path and have turned about "
+            f"{_nav_scan['deg']:.0f} degrees so far without moving forward. Only "
+            f"{_nav_scan['dir']} is available until you move forward — as soon as the way "
+            "ahead looks clear, move forward.")
+    if _nav_scan["deg"] >= 360:
+        text += (" You've turned all the way around: pick the clearest direction you've "
+                 "seen and keep turning to face it, or use stop to wait if nothing was clear.")
+    return text
+
+
+def _nav_sync_heading() -> None:
+    """Set the navigation heading straight from the gyro, when it's
+    reporting. The nav pose uses the gyro's own heading (0 = where the gyro
+    was last zeroed), so the heading in the navigation memory always matches
+    the gyro heading shown alongside it in each decision."""
+    g = _gyro()
+    if g is not None:
+        with _nav_lock:
+            _nav_pose["heading"] = _wrap_rad(g["yaw"])
+
+
 def _nav_record_motion(dx: float, dy: float, dtheta: float) -> None:
     """Fold one completed robot-relative motion (metres forward, metres left,
     radians CCW) into the dead-reckoned pose, and count the grid cell it ends
-    in as visited if that's a different cell from where it started."""
+    in as visited if that's a different cell from where it started.
+
+    When the gyro is available the heading comes from it rather than from
+    adding up commanded turns — those are open-loop and often fall well
+    short, which was the biggest source of drift. Distance is still
+    dead-reckoned from the command, but along the gyro's heading."""
     import math
     with _nav_lock:
         h = _nav_pose["heading"]
         before = _nav_cell(_nav_pose["x"], _nav_pose["y"])
         _nav_pose["x"] += dx * math.cos(h) - dy * math.sin(h)
         _nav_pose["y"] += dx * math.sin(h) + dy * math.cos(h)
-        _nav_pose["heading"] = math.atan2(math.sin(h + dtheta), math.cos(h + dtheta))
+        _nav_pose["heading"] = _wrap_rad(h + dtheta)
         after = _nav_cell(_nav_pose["x"], _nav_pose["y"])
         if after != before:
             _nav_visits[after] = _nav_visits.get(after, 0) + 1
@@ -1323,9 +1449,10 @@ def _nav_memory_text() -> str:
         history = list(_nav_history)
 
     lines = [
-        "Navigation memory (position is a rough dead-reckoning estimate: origin is "
-        "where you started, +x is your starting forward direction, +y is to its "
-        "left, heading is counter-clockwise from +x).",
+        "Navigation memory (position is a rough dead-reckoning estimate with its "
+        "origin where you started; heading is counter-clockwise, and is the same "
+        "as the gyro heading when the gyro is reporting — +x is gyro heading 0, "
+        "+y is gyro heading 90).",
         f"Current estimated position: {_nav_pose_text(pose)}.",
     ]
 
@@ -1453,6 +1580,9 @@ def _tool_drive_robot(
             return (f"Didn't move forward: something is {d:.2f} m straight ahead "
                     f"(the limit is {ROAM_LASER_STOP_M:.2f} m). Turn away first.")
 
+    # Gyro before the move, to report how far a turn actually went.
+    gyro_before = _gyro() if uw != 0.0 else None
+
     elapsed = 0.0
     aborted = False
     laser_stop: Optional[str] = None
@@ -1475,6 +1605,7 @@ def _tool_drive_robot(
 
     _publish(0.0, 0.0, 0.0)   # don't keep moving once this call returns
     _nav_record_motion(vx * elapsed, vy * elapsed, omega * elapsed)
+    _nav_sync_heading()   # replace the commanded turn with what actually happened
     if block:
         return f"Stopped after {elapsed:.1f}s of '{direction}': {block}."
     if laser_stop:
@@ -1482,6 +1613,12 @@ def _tool_drive_robot(
                 f"{laser_stop}.")
     if aborted:
         return f"Interrupted after {elapsed:.1f}s of '{direction}' — stopped."
+    if gyro_before is not None:
+        gyro_after = _gyro()
+        if gyro_after is not None:
+            # Positive = turned the requested way.
+            turned = math.degrees(_wrap_rad(gyro_after["yaw"] - gyro_before["yaw"])) * uw
+            summary = summary[:-1] + f" (the gyro measured {turned:.0f} degrees)."
     return summary
 
 
@@ -2016,6 +2153,8 @@ def _execute_tool(name: str, args: dict) -> str:
         return _tool_drive_robot(args.get("direction", "stop"), args.get("degrees"))
     if name == "read_distance_sensor":
         return _tool_read_distance_sensor()
+    if name == "read_gyro":
+        return _tool_read_gyro()
     return f"Unknown tool: {name}"
 
 
@@ -2346,7 +2485,12 @@ def llm_reply(
             except Exception:
                 args = {}
             print(f"[Tool: {name}({args})]", flush=True)
-            result = _execute_tool(name, args)
+            if name == "drive_robot":
+                # Never drive on the conversation alone: re-decide the move
+                # with a fresh camera image, gyro and laser reading first.
+                result = _drive_with_sensor_check(client, system_prompt, history, args)
+            else:
+                result = _execute_tool(name, args)
             history.append({
                 "role":         "tool",
                 "tool_call_id": tc["id"],
@@ -2549,6 +2693,9 @@ def roam_main(
         robot_block: Optional[str] = None   # last reported reason the robot can't drive; "" = it can
         while not stop_event.wait(0.1):
             if conversation_mode:
+                # A conversation (and any moves the person asked for) ends
+                # whatever turn scan was in progress.
+                _nav_reset_scan()
                 # Not navigating — use the cameras to check the person is
                 # still there instead. Skipped mid-exchange: the exchange
                 # itself resets the timer when it finishes.
@@ -2781,6 +2928,119 @@ def _person_visible(client: OpenAI) -> bool:
         return False
 
 
+def _sensor_snapshot() -> Optional[tuple[list, str]]:
+    """Capture everything a driving decision must see, all at once: a fresh
+    image from every camera, the front laser distance, and the gyro. Returns
+    (image_content_parts, sensor_text), or None if no camera image could be
+    captured — callers must not drive without one.
+
+    Every drive decision — the navigator's and the chat LLM's (see
+    _drive_with_sensor_check) — goes through this, so they all get the same
+    picture of the robot's surroundings."""
+    import math
+    frames = _capture_camera_frames(warmup_frames=2)
+    if not frames:
+        return None
+    images = [
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+        for _, _, b64 in frames
+    ]
+    labels = ", ".join(_camera_label(idx) for idx, _, _ in frames)
+
+    ahead = _front_distance_m()
+    laser = (f"Front laser: {ahead:.2f} m to the nearest thing straight ahead."
+             if ahead is not None else
+             "Front laser: no reading right now — forward moves will be refused until it reports.")
+
+    g = _gyro()
+    if g is None:
+        gyro = "Gyro: no reading right now."
+    else:
+        pitch, roll = math.degrees(g["pitch"]), math.degrees(g["roll"])
+        gyro = (f"Gyro: heading {math.degrees(_wrap_rad(g['yaw'])):.0f} deg "
+                "(counter-clockwise positive), "
+                f"turning at {math.degrees(g['rate']):.0f} deg/s, "
+                f"pitch {pitch:.1f} deg, roll {roll:.1f} deg.")
+        if max(abs(pitch), abs(roll)) > ROAM_GYRO_TILT_WARN_DEG:
+            gyro += (" WARNING: you're tilted — you may be on a ramp, an edge, "
+                     "or something you've driven onto.")
+
+    text = f"Camera views attached, in this order: {labels}.\n{laser}\n{gyro}"
+    return images, text
+
+
+def _latest_user_text(history: list[dict]) -> str:
+    for m in reversed(history):
+        if m.get("role") == "user" and isinstance(m.get("content"), str):
+            return m["content"]
+    return ""
+
+
+def _drive_with_sensor_check(
+    client: OpenAI, system_prompt: str, history: list[dict], args: dict,
+) -> str:
+    """Run a drive_robot call the chat LLM made — but only after showing it
+    a fresh camera image, gyro and laser reading and letting it confirm or
+    change the move. The chat LLM otherwise decides to drive from the
+    conversation alone, without having looked; this makes every chat drive
+    decision as informed as the navigator's. Costs one extra LLM call per
+    move, and nothing when the conversation doesn't involve driving."""
+    import json as _json
+    if args.get("direction", "stop") == "stop":
+        return _tool_drive_robot("stop")   # stopping never needs a look first
+    block = _robot_drive_block()
+    if block:
+        return f"Didn't move: {block}."
+    snap = _sensor_snapshot()
+    if snap is None:
+        return ("Didn't move: no camera image is available, and I never drive "
+                "without looking first.")
+    images, sensors = snap
+    asked = _latest_user_text(history)
+    try:
+        resp = client.chat.completions.create(
+            model=LLM_MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": [
+                    *images,
+                    {"type": "text", "text": (
+                        "(Automatic pre-move check — not from the person.) "
+                        f"The person said: \"{asked}\". In response you called "
+                        f"drive_robot({_json.dumps(args)}). Before it runs, this "
+                        f"is what you sense right now:\n{sensors}\n"
+                        "Make the drive_robot call you actually want given this — "
+                        "the same one if it's still right — or make no call if "
+                        "moving isn't safe or isn't what they asked. At most ONE call."
+                    )},
+                ]},
+            ],
+            tools=[DRIVE_ROBOT_TOOL],
+            tool_choice="auto",
+            max_tokens=300,
+            timeout=ROAM_NAV_LLM_TIMEOUT,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        )
+    except Exception as exc:
+        return f"Didn't move: the pre-move sensor check failed ({exc})."
+    msg = resp.choices[0].message
+    for tc in (msg.tool_calls or []):
+        if tc.function.name != "drive_robot":
+            continue
+        try:
+            final = _json.loads(tc.function.arguments)
+        except Exception:
+            final = {}
+        print(f"[Chat drive after sensor check: drive_robot({final})]", flush=True)
+        result = _tool_drive_robot(final.get("direction", "stop"), final.get("degrees"))
+        changed = "" if final == args else f" (changed the move to {_json.dumps(final)})"
+        return f"Checked the camera, gyro and laser first{changed}. {result}"
+    reason = re.sub(r"\s+", " ", _strip_think(msg.content or "")).strip()[:200]
+    print(f"[Chat drive cancelled after sensor check] {reason}", flush=True)
+    return ("Didn't move: after checking the camera, gyro and laser, decided not to."
+            + (f" {reason}" if reason else ""))
+
+
 def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
     """Ask the LLM to choose one bounded drive_robot movement based on the
     current camera views, then execute it. Called back-to-back by the
@@ -2816,22 +3076,28 @@ def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
     instead of repeating itself. If the model doesn't return a tool call (e.g.
     the backend doesn't support forcing one), the robot simply stays put
     for this cycle, which is the safe failure mode.
+
+    Every decision gets a fresh camera image, gyro and laser reading via
+    _sensor_snapshot(); without an image there's no decision this cycle.
+    Only the first drive_robot call in a reply is carried out — a second one
+    would be acting on an image taken before the first move.
     """
-    frames = _capture_camera_frames(warmup_frames=2)
-    if not frames:
+    snap = _sensor_snapshot()
+    if snap is None:
         return False
-    image_content = [
-        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
-        for _, _, b64 in frames
-    ]
-    labels = ", ".join(_camera_label(idx) for idx, _, _ in frames)
+    image_content, sensors = snap
+    _nav_sync_heading()
     memory = _nav_memory_text()
-    ahead = _front_distance_m()
-    laser = (f"Front laser: {ahead:.2f} m to the nearest thing straight ahead."
-             if ahead is not None else
-             "Front laser: no reading right now — forward moves will be refused until it reports.")
     with _nav_lock:
         pose_before = dict(_nav_pose)
+    # While scanning, only offer the committed turn direction.
+    tools = ROAM_NAV_TOOLS
+    if _nav_scan["dir"] is not None:
+        opposite = "rotate_left" if _nav_scan["dir"] == "rotate_right" else "rotate_right"
+        tool = copy.deepcopy(_NAV_DRIVE_ROBOT_TOOL)
+        enum = tool["function"]["parameters"]["properties"]["direction"]["enum"]
+        enum.remove(opposite)
+        tools = [tool]
     try:
         resp = client.chat.completions.create(
             model=LLM_MODEL,
@@ -2840,13 +3106,12 @@ def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
                 {"role": "user", "content": [
                     *image_content,
                     {"type": "text", "text": (
-                        f"{memory}\n\n{laser}\n\n"
-                        f"These are your current camera views, in this order: {labels}. "
+                        f"{memory}\n\n{sensors}\n\n{_nav_scan_text()}\n\n"
                         "Make ONE drive_robot call."
                     )},
                 ]},
             ],
-            tools=ROAM_NAV_TOOLS,
+            tools=tools,
             tool_choice="auto",
             max_tokens=1000,
             timeout=ROAM_NAV_LLM_TIMEOUT,
@@ -2872,10 +3137,41 @@ def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
             print(f"[Explore: drive_robot({args})]", flush=True)
             direction = args.get("direction", "stop")
             saw_person = direction == "wait_for_person"
+            turning = direction in ("rotate_left", "rotate_right")
+            # Enforce the scan: a turn the other way becomes a turn the
+            # committed way (the tool shouldn't even offer it, but the model
+            # can still produce it).
+            overridden = ""
+            if turning and _nav_scan["dir"] not in (None, direction):
+                overridden = (f" (you asked for {direction}, but you're scanning "
+                              f"{_nav_scan['dir']}, so it turned that way instead)")
+                print(f"[Explore: keeping scan direction — {direction} → {_nav_scan['dir']}]", flush=True)
+                direction = _nav_scan["dir"]
+            gyro_before = _gyro() if turning else None
             result = _tool_drive_robot("stop" if saw_person else direction,
                                        args.get("degrees"), should_abort=paused)
             acted = True
             action = direction + (f" {args['degrees']} deg" if args.get("degrees") and "rotate" in direction else "")
+            result += overridden
+
+            # Update the scan: turning extends it, actually moving forward
+            # (or stopping for a person) ends it.
+            if turning and result.startswith(("Turned", "Interrupted", "Stopped")):
+                gyro_after = _gyro()
+                if gyro_before is not None and gyro_after is not None:
+                    import math
+                    turned = abs(math.degrees(_wrap_rad(gyro_after["yaw"] - gyro_before["yaw"])))
+                else:
+                    turned = args.get("degrees") if args.get("degrees") in _TURN_DEGREE_CHOICES else 90
+                    turned = turned if result.startswith("Turned") else 0.0
+                _nav_scan["dir"] = direction
+                _nav_scan["deg"] += turned
+            elif direction == "forward" and (
+                    result.startswith("Moved")
+                    or (result.startswith("Stopped early") and "after 0.0s" not in result)):
+                _nav_reset_scan()
+            elif saw_person:
+                _nav_reset_scan()
             with _nav_lock:
                 _nav_history.append({
                     "t": time.time(), "pose": pose_before, "note": note,
@@ -2885,6 +3181,9 @@ def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
             # a plain stop (obstacle, unclear view) just stays put this step.
             if saw_person:
                 return True
+            # One move per decision: any further calls were planned from the
+            # pre-move image. The next step re-checks the sensors instead.
+            break
         if not acted:
             with _nav_lock:
                 _nav_history.append({
