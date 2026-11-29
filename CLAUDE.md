@@ -40,7 +40,8 @@ Mic (Brio 101 USB webcam)
 - **Compute:** everything runs locally on an NVIDIA DGX Spark mounted on the robot, with no internet connection — the vLLM server, the chatbot, Whisper, Piper/RVC, and the offline Wikipedia ZIM.
 - **Input:** Logitech Brio 101 webcam (USB Audio, card 2)
 - **Output:** HDA NVidia HDMI, device 3 (monitor "27E2UA")
-- **LLM:** `Qwen/Qwen3.6-35B-A3B-FP8` served via vLLM on the same DGX Spark at `http://localhost:8000/v1/`. `_find_llm_url()` tries localhost first; `http://192.168.0.78:8000/v1/` is only a development fallback for running the chatbot on another machine against the Spark's server over the LAN.
+- **LLM:** `nvidia/Qwen3.8-Flash-Next-FP4-Local` (the server lists it as `Qwen3.8-Flash-Next`; both names work), an OpenAI-compatible server on the same DGX Spark at `http://localhost:8000/v1/`. It supports vision, tool calls (including `tool_choice="required"`), and turning thinking off via `chat_template_kwargs.enable_thinking`. `_find_llm_url()` tries localhost first; the Spark's robot-network address, `http://10.41.43.14:8000/v1/`, is only a development fallback for running the chatbot on another machine.
+- **Spark address:** `rshoff@10.41.43.14` (used by `deploy.sh`).
 
 ## System dependencies
 

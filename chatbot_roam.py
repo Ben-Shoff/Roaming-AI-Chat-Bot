@@ -42,12 +42,12 @@ def _find_llm_url() -> str:
     the vLLM server, this chatbot, Whisper, Piper/RVC and the offline
     Wikipedia all run on that one machine, with no internet connection. So
     localhost is the normal case and the default — it's the server this
-    program expects to talk to. The fixed 192.168.0.78 address is only for
-    development, when the chatbot is run on another machine against the
-    Spark's server over the LAN."""
+    program expects to talk to. The Spark's own address on the robot network,
+    10.41.43.14, is only for development, when the chatbot is run on another
+    machine against the Spark's server."""
     import urllib.request, urllib.error
     for url in ("http://localhost:8000/v1/models",
-                "http://192.168.0.78:8000/v1/models"):
+                "http://10.41.43.14:8000/v1/models"):
         try:
             urllib.request.urlopen(url, timeout=0.5)
             return url[: -len("models")]   # strip /models, keep trailing /
@@ -58,7 +58,7 @@ def _find_llm_url() -> str:
     return "http://localhost:8000/v1/"
 
 LLM_BASE_URL     = _find_llm_url()
-LLM_MODEL        = "Qwen/Qwen3.6-35B-A3B-FP8"
+LLM_MODEL        = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
 WIKIPEDIA_ZIM_PATH = "~/Downloads/wikipedia_en_all_mini_2026-03.zim"
 
 # ── Roam Mode / swerve drive (NetworkTables) ───────────────────────────────────
