@@ -5,15 +5,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```bash
-# Activate venv (always required first)
-source .venv/bin/activate
+# From the laptop: set up a brand-new Spark (system packages, .venv, speech models)
+./deploy.sh --setup            # add --with-rvc for the optional RVC voices
 
-# Run the chatbot
-python chatbot.py
+# From the laptop: copy the code to the Spark and start roam mode
+./deploy.sh
 
-# Install/update dependencies
-pip install -r requirements.txt
+# On the Spark itself
+bash setup.sh                  # same one-time setup, run locally
+bash run.sh                    # start roam mode (activates .venv)
 ```
+
+`requirements.txt` is the core set. RVC voice conversion (Joseph Joestar / DIO voices) is optional and installed by `setup.sh --with-rvc`, because it pins old NumPy/SciPy versions that don't install on the Spark's Python 3.12; the code only imports it when an RVC personality is used.
 
 ## Architecture
 
@@ -42,6 +45,7 @@ Mic (Brio 101 USB webcam)
 - **Output:** HDA NVidia HDMI, device 3 (monitor "27E2UA")
 - **LLM:** `nvidia/Qwen3.8-Flash-Next-FP4-Local` (the server lists it as `Qwen3.8-Flash-Next`; both names work), an OpenAI-compatible server on the same DGX Spark at `http://localhost:8000/v1/`. It supports vision, tool calls (including `tool_choice="required"`), and turning thinking off via `chat_template_kwargs.enable_thinking`. `_find_llm_url()` tries localhost first; the Spark's robot-network address, `http://10.41.43.14:8000/v1/`, is only a development fallback for running the chatbot on another machine.
 - **Spark address:** `rshoff@10.41.43.14` (used by `deploy.sh`).
+- **Cameras:** a Brio 101 facing forward and two Logitech C270s facing 60° left and right (`CAMERA_ANGLES_DEG`), all on one USB hub. The C270s reserve too much USB bandwidth to stream alongside the Brio, so `CAMERA_ONE_AT_A_TIME = True` opens, reads and closes each camera in turn (~1–1.5 s per C270 per capture). Set it to `False` if the cameras move to separate USB ports. Directions are calibrated by voice ("hey sparky, calibrate cameras") and saved per USB port.
 
 ## System dependencies
 

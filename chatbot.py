@@ -47,7 +47,7 @@ def _find_llm_url() -> str:
 
 LLM_BASE_URL     = _find_llm_url()
 LLM_MODEL        = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
-WIKIPEDIA_ZIM_PATH = "~/Downloads/wikipedia_en_all_mini_2026-03.zim"
+WIKIPEDIA_ZIM_PATH = "~/Downloads/wikipedia_en_all_mini_2026-09.zim"
 TOOLS = [
     {
         "type": "function",

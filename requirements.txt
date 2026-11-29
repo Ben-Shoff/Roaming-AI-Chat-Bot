@@ -1,18 +1,21 @@
+# Core packages: everything roam and standard mode need. Installed by setup.sh.
+# The optional RVC voice conversion (Joseph Joestar / DIO voices) is installed
+# separately with `bash setup.sh --with-rvc` — it pins old NumPy/SciPy versions
+# that don't install on the Spark's Python 3.12, so it's kept out of here.
 faster-whisper>=1.0.0
 openai>=1.0.0
 sounddevice>=0.4.6
-webrtcvad>=2.0.10
-# rvc-python currently requires NumPy <=1.23.5.
-numpy>=1.23.0,<=1.23.5
-piper-tts>=1.2.0
+# Same `import webrtcvad`, but ships prebuilt wheels (incl. ARM64 / Python 3.12).
+webrtcvad-wheels>=2.0.10
+numpy>=1.23.0
+# 1.3+ provides the SynthesisConfig / audio_float_array API the code uses.
+piper-tts>=1.3.0
 beautifulsoup4>=4.12.0
 ddgs>=9.0.0
 huggingface-hub>=0.21.0
 libzim>=3.0.0
-opencv-python-headless>=4.8.0,<4.12.0
+opencv-python-headless>=4.8.0
 pyntcore>=2026.2.2
 requests>=2.31.0
-rvc-python>=0.1.5
-scipy>=1.10.0,<1.12.0
+scipy>=1.10.0
 soundfile>=0.12.1
-torch>=2.0.0

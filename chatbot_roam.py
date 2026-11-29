@@ -59,7 +59,7 @@ def _find_llm_url() -> str:
 
 LLM_BASE_URL     = _find_llm_url()
 LLM_MODEL        = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
-WIKIPEDIA_ZIM_PATH = "~/Downloads/wikipedia_en_all_mini_2026-03.zim"
+WIKIPEDIA_ZIM_PATH = "~/Downloads/wikipedia_en_all_mini_2026-09.zim"
 
 # ── Roam Mode / swerve drive (NetworkTables) ───────────────────────────────────
 def _find_robot_nt_host() -> str:
@@ -260,7 +260,7 @@ DRIVE_ROBOT_TOOL = {
                 },
                 "degrees": {
                     "type": "integer",
-                    "enum": [30, 45, 90],
+                    "enum": [30, 45, 60, 90],
                     "description": "Only used with rotate_left/rotate_right: how far to turn.",
                 },
             },
@@ -358,18 +358,29 @@ _EXPLORE_SYSTEM_PROMPT = (
     "cameras show something in your path, or the laser shows less than "
     f"{ROAM_LASER_STOP_M:.0f} m ahead (forward is refused then anyway). Don't turn just "
     "to look around or to vary your route. "
-    "When forward is obstructed, pick ONE direction, left or right, and keep "
-    "turning that same way, step by step, until the way ahead is clear, then "
-    "move forward. Never alternate left and right: that just wiggles in place "
-    "without ever seeing anything new. Each request tells you your current "
-    "turn scan; the other turn direction isn't available until you've moved "
-    "forward. "
+    "Each step works like this. First you see only your FRONT camera: if the "
+    "path ahead is clear, move forward; if forward is obstructed, choose turn. "
+    "You'll then be shown your LEFT and RIGHT cameras to pick the safer, more "
+    "open side. From then on keep turning that same way, step by step, until "
+    "the way ahead is clear, then move forward — never alternate left and "
+    "right: that just wiggles in place without ever seeing anything new. Each "
+    "request tells you your current turn scan; the other turn direction isn't "
+    "available until you've moved forward. "
     "If you see a person, "
     "hold position nearby so they have the chance to talk to you — do this "
     "with direction wait_for_person, which also greets them. Only use "
     "wait_for_person for an actual person; if you just need to stay still "
     "(an obstacle, a blocked or unclear view), use stop or turn away instead. "
-    "You may be shown more than one camera view at once, each labeled with which camera it's from. Only trust a label that states an actual direction (front/left/right or a degree offset) — a label that says the direction is unknown just means that camera hasn't been mapped to a direction yet, so judge your surroundings from the image content itself rather than assuming which way it's pointed. "
+    "You have up to three cameras: one pointing straight ahead and, on each "
+    "side, one pointing 60 degrees to the left and 60 degrees to the right. "
+    "Each image is captioned with where it points. The front view decides "
+    "whether forward is clear; the side views, shown only when you're "
+    "choosing which way to turn, show what you'd face after turning — a 60 "
+    "degree turn leaves you facing roughly what that side camera shows. "
+    "Things in the side views aren't in your forward path. "
+    "A caption that says the direction is unknown means that camera hasn't "
+    "been calibrated yet: judge it from the image content alone rather than "
+    "assuming which way it points. "
     "Never run into objects. A single move command moves about one meter. "
     "Each request also includes your heading and your recent moves with what "
     "you saw — use them to avoid repeating the same moves. "
@@ -1413,7 +1424,7 @@ _DRIVE_DIRECTIONS: dict[str, tuple[float, float, float]] = {
 }
 
 
-_TURN_DEGREE_CHOICES = (30, 45, 90)
+_TURN_DEGREE_CHOICES = (30, 45, 60, 90)
 
 
 # ── Navigation memory ──────────────────────────────────────────────────────────
@@ -1451,8 +1462,9 @@ def _nav_reset_scan() -> None:
 
 def _nav_scan_text() -> str:
     if _nav_scan["dir"] is None:
-        return ("Turn scan: not scanning. If you need to turn, choose left or right — "
-                "you'll then keep turning that same way until you move forward.")
+        return ("Turn scan: not scanning. If forward is obstructed, choose turn — you'll "
+                "then see your left and right cameras to pick the side, and keep turning "
+                "that same way until you move forward.")
     way = "RIGHT" if _nav_scan["dir"] == "rotate_right" else "LEFT"
     text = (f"Turn scan: you're turning {way} to find a clear path and have turned about "
             f"{_nav_scan['deg']:.0f} degrees so far without moving forward. Only "
@@ -1525,7 +1537,7 @@ def _tool_drive_robot(
     duration option, so every move is simple, predictable, and as fast as
     the robot is allowed to go.
 
-    rotate_left/rotate_right turn a fixed *degrees* amount (45 or 90)
+    rotate_left/rotate_right turn a fixed *degrees* amount (30, 45, 60 or 90)
     instead of running for an arbitrary time at an arbitrary speed. This is
     still an open-loop, timing-based approximation: it computes how long
     that turn takes at ROAM_MAX_ANGULAR_RPS and holds cmd_omega for that
@@ -1646,7 +1658,18 @@ def _tool_drive_robot(
     return summary
 
 
-CAMERA_MAX_COUNT = 3   # the original Brio 101 (1080p, front) plus 2 of the same family (720p, left/right)
+CAMERA_MAX_COUNT = 3   # front plus left/right at 60 degrees (any USB camera model)
+# Capture format requested from every camera (see _get_camera_capture): MJPG
+# keeps three cameras within one USB bus's bandwidth.
+CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS = 640, 480, 15
+# True: only one camera streams at a time — each is opened, read, and closed
+# again before the next one opens. Needed while all three cameras share one
+# USB hub: the C270s reserve far more bandwidth than they use, so with the
+# Brio already streaming they open but never deliver a frame. Costs about
+# 1-1.5 s per C270 per capture (warm-up after every open). Set to False once
+# the cameras are on separate USB ports/controllers, to keep them all open.
+CAMERA_ONE_AT_A_TIME = True
+CAMERA_SETTLE_FRAMES = 4   # extra frames discarded after each open in one-at-a-time mode (~0.27 s at 15 fps)
 
 # Mapping from camera device index -> a driving-relevant direction label
 # ("front", "left", "right", "back", a degree offset, or whatever string
@@ -1664,21 +1687,76 @@ CAMERA_DIRECTIONS_FILE = Path.home() / ".local" / "share" / "sparky" / "camera_d
 _COVER_BRIGHTNESS_DROP = 15.0
 
 
+# How far each calibrated direction label points from straight ahead, in
+# degrees, counter-clockwise positive (same convention as the gyro). The side
+# cameras are mounted 60 degrees off center. Used to tell the LLMs exactly
+# where each camera looks; a label not listed here is passed through as-is.
+CAMERA_ANGLES_DEG: dict[str, float] = {"front": 0.0, "left": 60.0, "right": -60.0}
+
+
 def _camera_label(idx: int) -> str:
     return CAMERA_DIRECTIONS.get(idx, f"camera {idx}, direction unknown")
 
 
+def _camera_view_desc(idx: int) -> str:
+    """A camera's label plus where it points, for the LLMs, e.g.
+    'left camera — points 60 degrees to your left of straight ahead'."""
+    label = CAMERA_DIRECTIONS.get(idx)
+    if label is None:
+        return f"camera {idx} — direction unknown (not calibrated yet)"
+    angle = CAMERA_ANGLES_DEG.get(label.strip().lower())
+    if angle is None:
+        return f"{label} camera"
+    if angle == 0:
+        return f"{label} camera — points straight ahead"
+    side = "left" if angle > 0 else "right"
+    return f"{label} camera — points {abs(angle):.0f} degrees to your {side} of straight ahead"
+
+
+def _camera_ports() -> dict[int, str]:
+    """Device index -> stable USB port id, from /dev/v4l/by-path. The
+    /dev/videoN numbers can be handed out in a different order after a
+    reboot or replug, but the port path stays the same as long as each
+    camera stays plugged into the same USB port — so calibration is saved
+    by port. Empty if by-path isn't available."""
+    ports: dict[int, str] = {}
+    base = Path("/dev/v4l/by-path")
+    try:
+        for link in base.iterdir():
+            if not link.name.endswith("video-index0"):   # the capture node, not metadata
+                continue
+            m = re.search(r"video(\d+)$", str(link.resolve()))
+            if m:
+                ports[int(m.group(1))] = link.name
+    except Exception:
+        pass
+    return ports
+
+
 def _load_camera_directions() -> None:
     """Load any previously calibrated camera->direction mapping from disk
-    into CAMERA_DIRECTIONS. Safe to call repeatedly; a missing or corrupt
-    file is treated as "nothing calibrated yet" rather than an error."""
+    into CAMERA_DIRECTIONS (device index -> label), translating saved USB
+    ports to whatever device numbers those cameras have right now. Safe to
+    call repeatedly; a missing or corrupt file is treated as "nothing
+    calibrated yet" rather than an error. Older files keyed by device
+    number are still read."""
     import json
     try:
         data = json.loads(CAMERA_DIRECTIONS_FILE.read_text())
-        CAMERA_DIRECTIONS.clear()
-        CAMERA_DIRECTIONS.update({int(k): v for k, v in data.items()})
     except Exception:
-        pass
+        return
+    mapping: dict[int, str] = {}
+    if isinstance(data.get("by_port"), dict):
+        port_to_idx = {port: idx for idx, port in _camera_ports().items()}
+        for port, label in data["by_port"].items():
+            if port in port_to_idx:
+                mapping[port_to_idx[port]] = label
+        for k, label in (data.get("by_index") or {}).items():
+            mapping.setdefault(int(k), label)
+    else:   # old format: {"<device index>": label}
+        mapping = {int(k): v for k, v in data.items() if str(k).isdigit()}
+    CAMERA_DIRECTIONS.clear()
+    CAMERA_DIRECTIONS.update(mapping)
 
 
 _load_camera_directions()   # populate CAMERA_DIRECTIONS as soon as this module loads
@@ -1686,9 +1764,12 @@ _load_camera_directions()   # populate CAMERA_DIRECTIONS as soon as this module 
 
 def _save_camera_directions() -> None:
     import json
+    ports = _camera_ports()
+    by_port = {ports[i]: label for i, label in CAMERA_DIRECTIONS.items() if i in ports}
+    by_index = {str(i): label for i, label in CAMERA_DIRECTIONS.items() if i not in ports}
     CAMERA_DIRECTIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
     CAMERA_DIRECTIONS_FILE.write_text(
-        json.dumps({str(k): v for k, v in CAMERA_DIRECTIONS.items()}, indent=2)
+        json.dumps({"by_port": by_port, "by_index": by_index}, indent=2)
     )
 
 
@@ -1769,10 +1850,13 @@ def calibrate_camera_directions() -> None:
 
     print(f"\nCalibrating {len(todo)} camera(s): {todo}")
     print("For each one: cover its lens completely (a hand or a cloth works), then press Enter.\n")
+    input("First make sure NO cameras are covered, then press Enter... ")
+    # Uncovered reference pictures, taken once (see _voice_calibrate_camera_directions
+    # for why they aren't re-taken between cameras).
+    baseline = {i: _camera_state(i) for i in todo}
 
     while todo:
         print(f"Remaining uncalibrated: {todo}")
-        baseline = {i: _camera_state(i) for i in todo}
         input("Cover ONE of the remaining cameras now, then press Enter... ")
         after = {i: _camera_state(i) for i in todo}
 
@@ -1861,9 +1945,21 @@ def _voice_calibrate_camera_directions(
         f"Starting camera calibration. I found {len(indices)} "
         f"camera{'s' if len(indices) != 1 else ''}. "
         "I'll ask you to cover one at a time — cover it, then say done. "
-        "Say stop calibration any time to cancel.",
+        "Say stop calibration any time to cancel. "
+        "First, make sure none of the cameras are covered while I take a look.",
         out_dev, voice_name, rvc_model,
     )
+
+    # The uncovered reference picture of every camera, taken once, before
+    # anyone is asked to cover anything. It used to be re-taken right after
+    # each "please cover the ... camera" prompt — fine when the cameras stayed
+    # open (a fraction of a second), but with CAMERA_ONE_AT_A_TIME each read
+    # takes a second or more, so the person's hand was usually already over
+    # the lens and "before" and "after" both looked covered.
+    baseline = {i: _camera_state(i) for i in indices}
+    print("[Camera calibration] uncovered brightness: "
+          + ", ".join(f"{i}: {s[0]:.0f}" if s else f"{i}: unreadable" for i, s in baseline.items()),
+          flush=True)
 
     remaining = list(indices)
     assigned: dict[int, str] = {}
@@ -1875,7 +1971,6 @@ def _voice_calibrate_camera_directions(
               out_dev, voice_name, rvc_model)
 
         while True:
-            baseline = {i: _camera_state(i) for i in remaining}
             audio = record_speech(in_dev, vad, timeout_sec=CONV_LISTEN_TIMEOUT)
             if audio is None:
                 speak(f"I didn't hear anything. Please cover the {direction} camera, then say done.",
@@ -1899,7 +1994,10 @@ def _voice_calibrate_camera_directions(
                 continue
 
             covered_idx, drop = max(scores.items(), key=lambda kv: kv[1])
-            print(f"[Camera calibration] cover scores: {scores}", flush=True)
+            print(f"[Camera calibration] cover scores: "
+                  + ", ".join(f"{i}: {s:.1f} (brightness {baseline[i][0]:.0f} -> {after[i][0]:.0f})"
+                              for i, s in scores.items()),
+                  flush=True)
             if drop < _COVER_BRIGHTNESS_DROP:
                 speak(f"I couldn't tell which camera was covered. Please cover the {direction} "
                       "camera completely, then say done.", out_dev, voice_name, rvc_model)
@@ -1923,12 +2021,27 @@ def _voice_calibrate_camera_directions(
               out_dev, voice_name, rvc_model)
 
 
+def _camera_name(idx: int) -> str:
+    """The driver's name for /dev/video<idx> (e.g. 'Brio 101'), or ''."""
+    try:
+        return Path(f"/sys/class/video4linux/video{idx}/name").read_text().strip()
+    except Exception:
+        return ""
+
+
 def _find_camera_indices(max_cameras: int = CAMERA_MAX_COUNT) -> list[int]:
-    """Return the video device indices for all connected cameras matching
-    the Brio-family keywords, in whatever order v4l2 reports them (usually
-    stable for a given set of physical USB ports, but not guaranteed across
-    reboots or replugging — see the direction-detection plans for how to
-    make this robust to that)."""
+    """Return the video device indices of the connected USB cameras, any
+    brand. Uses /dev/v4l/by-path (see _camera_ports), keeping only USB
+    capture nodes — each camera's metadata node is skipped. Calibration
+    labels are tied to USB ports, so the order here doesn't matter.
+
+    Falls back to matching Logitech-style names in `v4l2-ctl --list-devices`
+    only if by-path isn't available. (Matching names was the original
+    method; it silently ignored any camera from another manufacturer.)"""
+    usb = sorted(i for i, port in _camera_ports().items() if "usb" in port)
+    if usb:
+        return usb[:max_cameras]
+
     import subprocess
     indices: list[int] = []
     try:
@@ -1949,6 +2062,35 @@ def _find_camera_indices(max_cameras: int = CAMERA_MAX_COUNT) -> list[int]:
     except Exception:
         pass
     return indices[:max_cameras]
+
+
+def _camera_report() -> list[str]:
+    """One line per detected camera for the startup log: driver name, USB
+    port, calibrated label, and either the format it actually delivered or
+    why it failed. Opening them here also gets each camera's slow warm-up
+    out of the way before roaming starts."""
+    import cv2
+    ports = _camera_ports()
+    lines = []
+    for idx in _find_camera_indices():
+        who = (f"/dev/video{idx} '{_camera_name(idx) or 'unknown'}' "
+               f"[{_camera_label(idx)}] port {ports.get(idx, '?')}")
+        with _camera_lock:
+            cap = _get_camera_capture(idx)
+            if cap is None:
+                lines.append(f"{who}: FAILED to open (busy, unplugged, or no permission — check the video group)")
+                continue
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                cap.release()
+                _camera_captures.pop(idx, None)
+                lines.append(f"{who}: opened but FAILED to deliver a frame (often USB bandwidth — try another port or hub)")
+                continue
+            fourcc = int(cap.get(cv2.CAP_PROP_FOURCC))
+            fmt = "".join(chr((fourcc >> (8 * i)) & 0xFF) for i in range(4)).strip("\x00") or "?"
+        h, w = frame.shape[:2]
+        lines.append(f"{who}: OK {w}x{h} {fmt}")
+    return lines
 
 
 def _find_camera_index() -> Optional[int]:
@@ -1995,10 +2137,26 @@ def _get_camera_capture(idx: int):
     if cap is not None:
         cap.release()
         del _camera_captures[idx]
-    cap = cv2.VideoCapture(idx)
+    if CAMERA_ONE_AT_A_TIME:
+        # Free the shared USB bandwidth first: close every other camera so
+        # this one is the only stream. The same camera asked for again
+        # (e.g. several view_camera calls) stays open; switching costs one
+        # open + warm-up.
+        for other in list(_camera_captures):
+            _camera_captures.pop(other).release()
+    cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
     if not cap.isOpened():
         cap.release()
         return None
+    # Ask for compressed MJPG at a modest size and rate. OpenCV's default is
+    # uncompressed YUYV, and three uncompressed streams (plus the USB mic)
+    # don't fit in a shared USB 2 bus — the extra cameras then fail to start
+    # or time out. MJPG needs a fraction of the bandwidth. FOURCC must be set
+    # before the size. Best-effort: a camera that can't do it keeps its default.
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+    cap.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
     # Keep only the newest frame queued. With handles held open between
     # captures, a deeper driver buffer hands back frames that were queued
     # earlier — and since navigation now takes its photo the instant a move
@@ -2006,6 +2164,12 @@ def _get_camera_capture(idx: int):
     # stopped. Best-effort: ignored by backends that don't support it.
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     _warm_up_camera(cap)
+    if CAMERA_ONE_AT_A_TIME:
+        # Cameras are reopened for nearly every capture in this mode, so give
+        # auto-exposure a few more frames after the first non-black one —
+        # otherwise the LLM tends to get a dark, still-adjusting image.
+        for _ in range(CAMERA_SETTLE_FRAMES):
+            cap.read()
     _camera_captures[idx] = cap
     return cap
 
@@ -2058,16 +2222,28 @@ def _capture_camera_frame(warmup_frames: int = 2) -> Optional[tuple[bytes, str]]
     return raw, b64
 
 
-def _capture_camera_frames(warmup_frames: int = 2) -> list[tuple[int, bytes, str]]:
-    """Capture one JPEG frame from every connected camera (up to
-    CAMERA_MAX_COUNT). Returns a list of (device_index, raw_jpeg_bytes,
-    base64_string), skipping any camera that fails to open or returns no
-    frame — so a dead/disconnected camera degrades gracefully rather than
-    blocking the others."""
+def _camera_indices_for(labels: set[str]) -> list[int]:
+    """Device indices of the connected cameras calibrated with one of
+    *labels* (e.g. {"front"} or {"left", "right"}). If none match — the
+    cameras haven't been calibrated yet — returns every camera instead, so a
+    decision is never made blind."""
+    every = _find_camera_indices()
+    chosen = [i for i in every if CAMERA_DIRECTIONS.get(i, "").strip().lower() in labels]
+    return chosen or every
+
+
+def _capture_camera_frames(
+    warmup_frames: int = 2, indices: Optional[list[int]] = None,
+) -> list[tuple[int, bytes, str]]:
+    """Capture one JPEG frame from each camera in *indices* (default: every
+    connected camera, up to CAMERA_MAX_COUNT). Returns a list of
+    (device_index, raw_jpeg_bytes, base64_string), skipping any camera that
+    fails to open or returns no frame — so a dead/disconnected camera
+    degrades gracefully rather than blocking the others."""
     import cv2, base64
     frames: list[tuple[int, bytes, str]] = []
     with _camera_lock:
-        for idx in _find_camera_indices():
+        for idx in (indices if indices is not None else _find_camera_indices()):
             cap = _get_camera_capture(idx)
             if cap is None:
                 continue
@@ -2952,7 +3128,7 @@ def _person_visible(client: OpenAI) -> bool:
         return False
 
 
-_DRIVE_DIRECTION_NAMES = ("forward", "rotate_left", "rotate_right", "stop", "wait_for_person")
+_DRIVE_DIRECTION_NAMES = ("forward", "rotate_left", "rotate_right", "stop", "wait_for_person", "turn")
 _TEXT_DIRECTION_RE = re.compile(
     r"""["']?direction["']?\s*[:=]\s*["']?(%s)\b""" % "|".join(_DRIVE_DIRECTION_NAMES))
 _TEXT_DEGREES_RE = re.compile(r"""["']?degrees["']?\s*[:=]\s*["']?(\d+)""")
@@ -2995,24 +3171,40 @@ def _drive_calls(msg) -> list[dict]:
     return [args]
 
 
-def _sensor_snapshot() -> Optional[tuple[list, str]]:
+def _sensor_snapshot(indices: Optional[list[int]] = None) -> Optional[tuple[list, str]]:
     """Capture everything a driving decision must see, all at once: a fresh
-    image from every camera, the front laser distance, and the gyro. Returns
-    (image_content_parts, sensor_text), or None if no camera image could be
-    captured — callers must not drive without one.
+    image from each camera in *indices* (default: every camera), the front
+    laser distance, and the gyro. Returns (image_content_parts, sensor_text),
+    or None if no camera image could be captured — callers must not drive
+    without one.
 
-    Every drive decision — the navigator's and the chat LLM's (see
-    _drive_with_sensor_check) — goes through this, so they all get the same
-    picture of the robot's surroundings."""
+    Every drive decision — the navigator's (front camera each step, side
+    cameras when choosing a turn) and the chat LLM's (see
+    _drive_with_sensor_check) — goes through this."""
     import math
-    frames = _capture_camera_frames(warmup_frames=2)
+    t0 = time.monotonic()
+    frames = _capture_camera_frames(warmup_frames=2, indices=indices)
+    expected = len(indices) if indices is not None else len(_find_camera_indices())
+    print(f"[Cameras: {len(frames)} of {expected} captured in {time.monotonic() - t0:.1f} s"
+          + (" — one at a time" if CAMERA_ONE_AT_A_TIME else "") + "]", flush=True)
     if not frames:
         return None
-    images = [
-        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
-        for _, _, b64 in frames
-    ]
-    labels = ", ".join(_camera_label(idx) for idx, _, _ in frames)
+
+    # Left-to-right as the robot sees the world (left 60, front, right 60),
+    # so the views read as one panorama; uncalibrated cameras go last.
+    def _order(frame) -> float:
+        label = (CAMERA_DIRECTIONS.get(frame[0]) or "").strip().lower()
+        angle = CAMERA_ANGLES_DEG.get(label)
+        return -angle if angle is not None else 1e9
+    frames = sorted(frames, key=_order)
+
+    # Each image is captioned right before it, so the model can't mix up
+    # which view is which.
+    images = []
+    for idx, _, b64 in frames:
+        images.append({"type": "text", "text": f"[{_camera_view_desc(idx)}]"})
+        images.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+    labels = "; ".join(_camera_view_desc(idx) for idx, _, _ in frames)
 
     ahead = _front_distance_m()
     laser = _laser_text(ahead)
@@ -3037,7 +3229,8 @@ def _sensor_snapshot() -> Optional[tuple[list, str]]:
             gyro += (" WARNING: you're tilted — you may be on a ramp, an edge, "
                      "or something you've driven onto.")
 
-    text = f"Camera views attached, in this order: {labels}.\n{laser}\n{gyro}"
+    text = (f"Camera views above, each captioned, left to right: {labels}.\n"
+            f"{laser}\n{gyro}")
     return images, text
 
 
@@ -3113,6 +3306,84 @@ def _drive_with_sensor_check(
 _nav_tool_choice = "required"
 
 
+def _nav_llm_call(client: OpenAI, image_content: list, text: str, tool: dict):
+    """One navigator LLM call: system prompt, captioned camera images plus
+    text, and a single drive_robot tool. Returns the reply message."""
+    resp = client.chat.completions.create(
+        model=LLM_MODEL,
+        messages=[
+            {"role": "system", "content": _EXPLORE_SYSTEM_PROMPT},
+            {"role": "user", "content": [*image_content, {"type": "text", "text": text}]},
+        ],
+        tools=[tool],
+        tool_choice=_nav_tool_choice,
+        max_tokens=1000,
+        timeout=ROAM_NAV_LLM_TIMEOUT,
+        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+    )
+    return resp.choices[0].message
+
+
+def _nav_tool_with(directions: list[str], extra_description: str = "",
+                   require_degrees: bool = False) -> dict:
+    """The navigator's drive_robot tool, restricted to *directions*."""
+    tool = copy.deepcopy(_NAV_DRIVE_ROBOT_TOOL)
+    params = tool["function"]["parameters"]
+    params["properties"]["direction"]["enum"] = directions
+    if require_degrees:
+        params["required"] = params["required"] + ["degrees"]
+    tool["function"]["description"] += extra_description
+    return tool
+
+
+def _nav_front_tool() -> dict:
+    """Stage 1 (front camera only). With no turn in progress, the model can
+    only say *that* it needs to turn — it hasn't seen the sides yet, so the
+    side is chosen in stage 2 (_nav_choose_turn). Mid-scan, only the
+    committed turn direction is offered."""
+    if _nav_scan["dir"] is None:
+        return _nav_tool_with(
+            ["forward", "turn", "stop", "wait_for_person"],
+            " Use turn when forward is obstructed: you'll then be shown your left "
+            "and right cameras to choose which way to turn.",
+        )
+    return _nav_tool_with(["forward", _nav_scan["dir"], "stop", "wait_for_person"])
+
+
+def _nav_choose_turn(client: OpenAI, memory: str) -> Optional[tuple[str, int, str]]:
+    """Stage 2: forward is obstructed and no turn is in progress. Capture the
+    left and right cameras and have the model pick the safer, more open side
+    and how far to turn. Returns (rotate_left|rotate_right, degrees, its
+    observation), or None if there's no side image or no usable answer —
+    the caller then stays put this step rather than turning blind."""
+    snap = _sensor_snapshot(_camera_indices_for({"left", "right"}))
+    if snap is None:
+        return None
+    image_content, sensors = snap
+    msg = _nav_llm_call(
+        client, image_content,
+        f"{memory}\n\n{sensors}\n\n"
+        "Forward is obstructed, so you're going to turn. These are your LEFT and "
+        "RIGHT cameras, each pointing 60 degrees off straight ahead. Compare them "
+        "and choose the safer, more open side — rotate_left or rotate_right — and "
+        "how far: 60 degrees leaves you facing roughly what that camera shows. "
+        "You'll keep turning that way until forward is clear. Make ONE "
+        "drive_robot call, using the tool.",
+        _nav_tool_with(["rotate_left", "rotate_right"], require_degrees=True),
+    )
+    calls = _drive_calls(msg)
+    if not calls or calls[0].get("direction") not in ("rotate_left", "rotate_right"):
+        print("[Explore side check: no usable turn choice — staying put]", flush=True)
+        return None
+    args = calls[0]
+    observation = re.sub(r"\s+", " ", str(args.get("observation", "") or "")).strip()
+    if observation:
+        print(f"[Explore sees (sides): {observation}]", flush=True)
+    degrees = args.get("degrees") if args.get("degrees") in _TURN_DEGREE_CHOICES else 60
+    print(f"[Explore: side check chose {args['direction']} {degrees} deg]", flush=True)
+    return args["direction"], degrees, observation
+
+
 def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
     """Ask the LLM to choose one bounded drive_robot movement based on the
     current camera views, then execute it. Called back-to-back by the
@@ -3130,19 +3401,19 @@ def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
     and is holding position for them), so the caller can start a
     conversation. A plain "stop" returns False and exploring carries on.
 
-    Captures a frame from every connected camera (up to CAMERA_MAX_COUNT)
-    and sends all of them in one call so the model can reason about its
-    full surroundings, not just whatever the primary camera sees — this is
-    the main payoff of having multiple cameras for navigation. Each image is
-    labeled with _camera_label(), which is only a placeholder ("direction
-    unknown") until a real camera-direction mapping is implemented; until
-    then the model can use relative cues between images but can't reliably
-    turn toward "whichever camera saw the person."
+    Two stages. Every step starts with the FRONT camera only (plus laser and
+    gyro): move forward if it's clear, otherwise "turn". A new turn then
+    captures the LEFT and RIGHT cameras (_nav_choose_turn) and the model
+    picks the safer side from those; mid-scan the committed direction is
+    reused without re-checking the sides, so it can't wiggle. Only capturing
+    the side cameras when actually turning also keeps ordinary forward steps
+    fast with CAMERA_ONE_AT_A_TIME. Each image is captioned with where its
+    camera points (_camera_view_desc).
 
     Uses _EXPLORE_SYSTEM_PROMPT — a minimal, navigation-only prompt, not the
-    chatbot's personality prompt — and only exposes ROAM_NAV_TOOLS (just
-    drive_robot), so this cheap, frequent decision is never diluted by
-    conversational context. Each request also carries the navigation memory
+    chatbot's personality prompt — and only exposes a navigator-only
+    drive_robot tool (_nav_front_tool / _nav_tool_with), so this cheap,
+    frequent decision is never diluted by conversational context. Each request also carries the navigation memory
     (see _nav_memory_text) — heading and the last few decisions — so the
     model doesn't repeat itself. If the model doesn't return a tool call (e.g.
     the backend doesn't support forcing one), the robot simply stays put
@@ -3154,7 +3425,17 @@ def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
     would be acting on an image taken before the first move.
     """
     global _nav_tool_choice
-    snap = _sensor_snapshot()
+    import math
+
+    def _record(note: str, action: str, result: str) -> None:
+        with _nav_lock:
+            _nav_history.append({
+                "t": time.time(), "pose": pose_before, "note": note,
+                "action": action, "result": result,
+            })
+
+    # ── Stage 1: the front camera decides forward vs. turn ─────────────────
+    snap = _sensor_snapshot(_camera_indices_for({"front"}))
     if snap is None:
         return False
     image_content, sensors = snap
@@ -3162,105 +3443,90 @@ def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
     memory = _nav_memory_text()
     with _nav_lock:
         pose_before = dict(_nav_pose)
-    # While scanning, only offer the committed turn direction.
-    tools = ROAM_NAV_TOOLS
-    if _nav_scan["dir"] is not None:
-        opposite = "rotate_left" if _nav_scan["dir"] == "rotate_right" else "rotate_right"
-        tool = copy.deepcopy(_NAV_DRIVE_ROBOT_TOOL)
-        enum = tool["function"]["parameters"]["properties"]["direction"]["enum"]
-        enum.remove(opposite)
-        tools = [tool]
     try:
-        resp = client.chat.completions.create(
-            model=LLM_MODEL,
-            messages=[
-                {"role": "system", "content": _EXPLORE_SYSTEM_PROMPT},
-                {"role": "user", "content": [
-                    *image_content,
-                    {"type": "text", "text": (
-                        f"{memory}\n\n{sensors}\n\n{_nav_scan_text()}\n\n"
-                        "Make ONE drive_robot call, using the tool."
-                    )},
-                ]},
-            ],
-            tools=tools,
-            tool_choice=_nav_tool_choice,
-            max_tokens=1000,
-            timeout=ROAM_NAV_LLM_TIMEOUT,
-            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        msg = _nav_llm_call(
+            client, image_content,
+            f"{memory}\n\n{sensors}\n\n{_nav_scan_text()}\n\n"
+            "This is your FRONT camera. Make ONE drive_robot call, using the tool.",
+            _nav_front_tool(),
         )
-        msg = resp.choices[0].message
         text = re.sub(r"\s+", " ", _strip_think(msg.content or "")).strip()
         if text:
             print(text, flush=True)
         note = text[:200] or "(no comment)"
-        acted = False
-        for args in _drive_calls(msg):
-            if paused():
-                # A conversation started while the LLM was deciding — drop
-                # the stale decision; the person owns the robot now.
-                print("[Explore: conversation started, discarding move]", flush=True)
-                return False
-            observation = re.sub(r"\s+", " ", str(args.pop("observation", "") or "")).strip()
-            if observation:
-                print(f"[Explore sees: {observation}]", flush=True)
-                note = observation[:300]
-            print(f"[Explore: drive_robot({args})]", flush=True)
-            direction = args.get("direction", "stop")
-            saw_person = direction == "wait_for_person"
-            turning = direction in ("rotate_left", "rotate_right")
-            # Enforce the scan: a turn the other way becomes a turn the
-            # committed way (the tool shouldn't even offer it, but the model
-            # can still produce it).
-            overridden = ""
-            if turning and _nav_scan["dir"] not in (None, direction):
-                overridden = (f" (you asked for {direction}, but you're scanning "
-                              f"{_nav_scan['dir']}, so it turned that way instead)")
-                print(f"[Explore: keeping scan direction — {direction} → {_nav_scan['dir']}]", flush=True)
-                direction = _nav_scan["dir"]
-            gyro_before = _gyro() if turning else None
-            result = _tool_drive_robot("stop" if saw_person else direction,
-                                       args.get("degrees"), should_abort=paused)
-            acted = True
-            action = direction + (f" {args['degrees']} deg" if args.get("degrees") and "rotate" in direction else "")
-            result += overridden
+        calls = _drive_calls(msg)
+        if not calls:
+            _record(note, "no drive_robot call", "stayed put")
+            return False
+        # One move per decision: any further calls were planned from the
+        # pre-move image. The next step re-checks the sensors instead.
+        args = calls[0]
+        if paused():
+            # A conversation started while the LLM was deciding — drop
+            # the stale decision; the person owns the robot now.
+            print("[Explore: conversation started, discarding move]", flush=True)
+            return False
+        observation = re.sub(r"\s+", " ", str(args.pop("observation", "") or "")).strip()
+        if observation:
+            print(f"[Explore sees (front): {observation}]", flush=True)
+            note = observation[:300]
+        print(f"[Explore: drive_robot({args})]", flush=True)
+        direction = args.get("direction", "stop")
+        degrees = args.get("degrees")
 
-            # Update the scan: turning extends it, actually moving forward
-            # (or stopping for a person) ends it.
-            if turning and result.startswith(("Turned", "Interrupted", "Stopped")):
-                gyro_after = _gyro()
-                if gyro_before is not None and gyro_after is not None:
-                    import math
-                    turned = abs(math.degrees(_wrap_rad(gyro_after["yaw"] - gyro_before["yaw"])))
-                else:
-                    turned = args.get("degrees") if args.get("degrees") in _TURN_DEGREE_CHOICES else 90
-                    turned = turned if result.startswith("Turned") else 0.0
-                _nav_scan["dir"] = direction
-                _nav_scan["deg"] += turned
-            elif direction == "forward" and (
-                    result.startswith("Moved")
-                    or (result.startswith("Stopped early") and "after 0.0s" not in result)):
-                _nav_reset_scan()
-            elif saw_person:
-                _nav_reset_scan()
-            with _nav_lock:
-                _nav_history.append({
-                    "t": time.time(), "pose": pose_before, "note": note,
-                    "action": action, "result": result,
-                })
-            # Only an explicit "a person is here" starts a conversation —
-            # a plain stop (obstacle, unclear view) just stays put this step.
-            if saw_person:
-                return True
-            # One move per decision: any further calls were planned from the
-            # pre-move image. The next step re-checks the sensors instead.
-            break
-        if not acted:
-            with _nav_lock:
-                _nav_history.append({
-                    "t": time.time(), "pose": pose_before, "note": note,
-                    "action": "no drive_robot call", "result": "stayed put",
-                })
+        # ── Stage 2: turning — the side cameras pick the direction ─────────
+        overridden = ""
+        if direction in ("turn", "rotate_left", "rotate_right"):
+            if _nav_scan["dir"] is not None:
+                # Mid-scan: keep the committed direction (the tool only
+                # offers it, but the model can still produce something else).
+                if direction not in ("turn", _nav_scan["dir"]):
+                    overridden = (f" (you asked for {direction}, but you're scanning "
+                                  f"{_nav_scan['dir']}, so it turned that way instead)")
+                    print(f"[Explore: keeping scan direction — {direction} → {_nav_scan['dir']}]", flush=True)
+                direction = _nav_scan["dir"]
+            else:
+                side = _nav_choose_turn(client, memory)
+                if side is None:
+                    _record(note, "turn", "stayed put: couldn't check the side cameras")
+                    return False
+                direction, degrees, side_note = side
+                if side_note:
+                    note = f"{note} | sides: {side_note}"[:400]
+                if paused():
+                    print("[Explore: conversation started, discarding move]", flush=True)
+                    return False
+
+        saw_person = direction == "wait_for_person"
+        turning = direction in ("rotate_left", "rotate_right")
+        gyro_before = _gyro() if turning else None
+        result = _tool_drive_robot("stop" if saw_person else direction,
+                                   degrees, should_abort=paused)
+        action = direction + (f" {degrees} deg" if degrees and turning else "")
+        result += overridden
+
+        # Update the scan: turning extends it, actually moving forward
+        # (or stopping for a person) ends it.
+        if turning and result.startswith(("Turned", "Interrupted", "Stopped")):
+            gyro_after = _gyro()
+            if gyro_before is not None and gyro_after is not None:
+                turned = abs(math.degrees(_wrap_rad(gyro_after["yaw"] - gyro_before["yaw"])))
+            else:
+                turned = degrees if degrees in _TURN_DEGREE_CHOICES else 90
+                turned = turned if result.startswith("Turned") else 0.0
+            _nav_scan["dir"] = direction
+            _nav_scan["deg"] += turned
+        elif direction == "forward" and (
+                result.startswith("Moved")
+                or (result.startswith("Stopped early") and "after 0.0s" not in result)):
+            _nav_reset_scan()
+        elif saw_person:
+            _nav_reset_scan()
+        _record(note, action, result)
+        # Only an explicit "a person is here" starts a conversation —
+        # a plain stop (obstacle, unclear view) just stays put this step.
+        if saw_person:
+            return True
     except Exception as exc:
         print(f"[_roam_navigate_step error] {exc}", file=sys.stderr)
         # An older vLLM may not support tool_choice="required" and reject
@@ -3472,6 +3738,8 @@ def main() -> None:
     if camera_indices:
         print(f"Camera → {len(camera_indices)} detected (enabled): "
               f"{', '.join(_camera_label(i) for i in camera_indices)}")
+        for line in _camera_report():
+            print(f"         {line}")
     else:
         print("Camera → not detected (camera features disabled)")
 
