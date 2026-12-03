@@ -26,7 +26,7 @@ Single-file voice pipeline (`chatbot.py`):
 Mic (Brio 101 USB webcam)
   └─ VAD (webrtcvad, mode 3) — 30 ms frames, 1.2 s silence threshold
        └─ STT (faster-whisper, base model, CPU int8)
-            └─ LLM (OpenAI-compatible API → vLLM on localhost:8000, same DGX Spark)
+            └─ LLM (OpenAI-compatible API → vLLM on localhost:8888, same DGX Spark)
                  └─ TTS (piper-tts, en_US-lessac-medium voice)
                       └─ Speaker (HDA NVidia HDMI output)
 ```
@@ -43,9 +43,9 @@ Mic (Brio 101 USB webcam)
 - **Compute:** everything runs locally on an NVIDIA DGX Spark mounted on the robot, with no internet connection — the vLLM server, the chatbot, Whisper, Piper/RVC, and the offline Wikipedia ZIM.
 - **Input:** Logitech Brio 101 webcam (USB Audio, card 2)
 - **Output:** HDA NVidia HDMI, device 3 (monitor "27E2UA")
-- **LLM:** `nvidia/Qwen3.8-Flash-Next-FP4-Local` (the server lists it as `Qwen3.8-Flash-Next`; both names work), an OpenAI-compatible server on the same DGX Spark at `http://localhost:8000/v1/`. It supports vision, tool calls (including `tool_choice="required"`), and turning thinking off via `chat_template_kwargs.enable_thinking`. `_find_llm_url()` tries localhost first; the Spark's robot-network address, `http://10.41.43.14:8000/v1/`, is only a development fallback for running the chatbot on another machine.
+- **LLM:** `nvidia/Qwen3.8-Flash-Next-FP4-Local` (the server lists it as `Qwen3.8-Flash-Next`; both names work), an OpenAI-compatible server on the same DGX Spark at `http://localhost:8888/v1/`. It supports vision, tool calls (including `tool_choice="required"`), and turning thinking off via `chat_template_kwargs.enable_thinking`. `_find_llm_url()` tries localhost first; the Spark's robot-network address, `http://10.41.43.14:8888/v1/`, is only a development fallback for running the chatbot on another machine.
 - **Spark address:** `rshoff@10.41.43.14` (used by `deploy.sh`).
-- **Cameras:** a Brio 101 facing forward and two Logitech C270s facing 60° left and right (`CAMERA_ANGLES_DEG`), all on one USB hub. The C270s reserve too much USB bandwidth to stream alongside the Brio, so `CAMERA_ONE_AT_A_TIME = True` opens, reads and closes each camera in turn (~1–1.5 s per C270 per capture). Set it to `False` if the cameras move to separate USB ports. Directions are calibrated by voice ("hey sparky, calibrate cameras") and saved per USB port.
+- **Cameras:** a Brio 101 facing forward and two Logitech C270s facing 60° left and right (`CAMERA_ANGLES_DEG`). The Brio (and the speaker) are on one USB port, the two C270s on the other. With `CAMERA_SHARING = "auto"` every camera stays open and streams at once; if cameras on the same USB port don't fit together (the C270s reserve far more bandwidth than they use), that port switches to taking turns — each camera opened, read and closed — for the rest of the run (~1–1.5 s per C270 per capture), and the startup report says so. If that still isn't enough (ports on one USB controller share its bandwidth), every camera takes turns as a last resort. `"one_at_a_time"` forces taking turns for every camera. Directions are calibrated by voice ("hey sparky, calibrate cameras") and saved per USB port.
 
 ## System dependencies
 

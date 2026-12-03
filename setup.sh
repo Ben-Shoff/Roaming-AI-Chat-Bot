@@ -8,7 +8,7 @@
 # Needs internet access while it runs, and sudo for the system packages.
 # Safe to re-run: finished steps are skipped or just re-checked.
 #
-# The LLM server (port 8000) isn't installed here — it's set up separately on
+# The LLM server (port 8888) isn't installed here — it's set up separately on
 # the Spark; this only checks that it's answering.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -105,10 +105,10 @@ if command -v v4l2-ctl >/dev/null && v4l2-ctl --list-devices 2>/dev/null | grep 
 else
   echo "  Cameras: none detected yet — plug them in (or check the video group)."
 fi
-if curl -s --max-time 3 http://localhost:8000/v1/models >/dev/null; then
-  echo "  LLM server: answering on localhost:8000"
+if curl -s --max-time 3 http://localhost:8888/v1/models >/dev/null; then
+  echo "  LLM server: answering on localhost:8888"
 else
-  echo "  LLM server: NOT answering on localhost:8000 — start it before running Sparky."
+  echo "  LLM server: NOT answering on localhost:8888 — start it before running Sparky."
 fi
 
 echo "=== Setup complete. Start Sparky with: bash run.sh ==="

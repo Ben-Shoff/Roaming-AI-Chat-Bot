@@ -36,14 +36,14 @@ from openai import OpenAI
 def _find_llm_url() -> str:
     """Try localhost first; fall back to the fixed remote IP."""
     import urllib.request, urllib.error
-    for url in ("http://localhost:8000/v1/models",
-                "http://10.41.43.14:8000/v1/models"):
+    for url in ("http://localhost:8888/v1/models",
+                "http://10.41.43.14:8888/v1/models"):
         try:
             urllib.request.urlopen(url, timeout=0.5)
             return url[: -len("models")]   # strip /models, keep trailing /
         except Exception:
             pass
-    return "http://localhost:8000/v1/"
+    return "http://localhost:8888/v1/"
 
 LLM_BASE_URL     = _find_llm_url()
 LLM_MODEL        = "nvidia/Qwen3.8-Flash-Next-FP4-Local"

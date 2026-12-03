@@ -46,8 +46,8 @@ def _find_llm_url() -> str:
     10.41.43.14, is only for development, when the chatbot is run on another
     machine against the Spark's server."""
     import urllib.request, urllib.error
-    for url in ("http://localhost:8000/v1/models",
-                "http://10.41.43.14:8000/v1/models"):
+    for url in ("http://localhost:8888/v1/models",
+                "http://10.41.43.14:8888/v1/models"):
         try:
             urllib.request.urlopen(url, timeout=0.5)
             return url[: -len("models")]   # strip /models, keep trailing /
@@ -55,7 +55,7 @@ def _find_llm_url() -> str:
             pass
     # Neither answered — usually vLLM on the Spark is still loading. Return the
     # base URL (not the /models probe URL), so calls work once it's up.
-    return "http://localhost:8000/v1/"
+    return "http://localhost:8888/v1/"
 
 LLM_BASE_URL     = _find_llm_url()
 LLM_MODEL        = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
@@ -280,27 +280,37 @@ _NAV_DRIVE_ROBOT_TOOL["function"]["description"] += (
     "stops the robot and greets them. To stay still for any other reason "
     "(an obstacle, a blocked view, being unsure), use stop instead."
 )
+# EXPLANATIONS OFF — the navigator outputs only its decision. To have it
+# explain itself again: uncomment the two blocks marked "EXPLANATIONS OFF"
+# (here and in _EXPLORE_SYSTEM_PROMPT), and delete the line right after each
+# block that replaced it (`_nav_params["required"] = ["direction"]` and the
+# "Don't explain your decision…" prompt sentence). The logging of
+# "observation" in _roam_navigate_step and _nav_choose_turn stays in place
+# and just logs nothing while it's off.
+#
 # The navigator is forced to make a tool call (tool_choice="required"), which
 # also stops it writing any text — so its look at the scene has to happen
 # inside the call. "observation" is listed first and required, so the model
 # describes what it sees before it picks a direction; it's logged and kept in
 # the navigation memory.
 _nav_params = _NAV_DRIVE_ROBOT_TOOL["function"]["parameters"]
-_nav_params["properties"] = {
-    "observation": {
-        "type": "string",
-        "description": (
-            "Fill this in FIRST, starting with the cameras. Describe what the "
-            "camera views show ahead and around you (open floor, obstacles and "
-            "how close they look, people) — the cameras decide whether the path "
-            "is clear. Then say whether the laser and gyro agree, and why the "
-            "move you're about to choose is the safe and best one. One to three "
-            "sentences."
-        ),
-    },
-    **_nav_params["properties"],
-}
-_nav_params["required"] = ["observation", "direction"]
+# EXPLANATIONS OFF:
+# _nav_params["properties"] = {
+#     "observation": {
+#         "type": "string",
+#         "description": (
+#             "Fill this in FIRST, starting with the cameras. Describe what the "
+#             "camera views show ahead and around you (open floor, obstacles and "
+#             "how close they look, people) — the cameras decide whether the path "
+#             "is clear. Then say whether the laser and gyro agree, and why the "
+#             "move you're about to choose is the safe and best one. One to three "
+#             "sentences."
+#         ),
+#     },
+#     **_nav_params["properties"],
+# }
+# _nav_params["required"] = ["observation", "direction"]
+_nav_params["required"] = ["direction"]
 # Used for the focused per-step navigation decision while exploring.
 ROAM_NAV_TOOLS = [_NAV_DRIVE_ROBOT_TOOL]
 # Lets the chat LLM answer questions about the front laser (the navigator gets
@@ -348,11 +358,16 @@ _EXPLORE_SYSTEM_PROMPT = (
     "what the camera views show, and a move is only safe if the cameras show a "
     "clear path for it. The laser and gyro are supporting information — they "
     "never make a move safe on their own. "
-    "Always look carefully at the camera views before deciding. Put your "
-    "description of the scene and your reasoning in the call's observation "
-    "field — that's where it's logged — and make the call with the "
-    "drive_robot tool itself; never just write the call out as text, because "
-    "text is not a command and the robot won't move. "
+    "Always look carefully at the camera views before deciding. "
+    # EXPLANATIONS OFF:
+    # "Put your "
+    # "description of the scene and your reasoning in the call's observation "
+    # "field — that's where it's logged — and make the call with the "
+    # "drive_robot tool itself; never just write the call out as text, because "
+    # "text is not a command and the robot won't move. "
+    "Don't explain your decision — just make the drive_robot call with the "
+    "tool itself; never write the call out as text, because text is not a "
+    "command and the robot won't move. "
     "Explore by moving FORWARD whenever the cameras show a clear path ahead. "
     "Forward is your default: only turn when forward is obstructed — the "
     "cameras show something in your path, or the laser shows less than "
@@ -1662,14 +1677,17 @@ CAMERA_MAX_COUNT = 3   # front plus left/right at 60 degrees (any USB camera mod
 # Capture format requested from every camera (see _get_camera_capture): MJPG
 # keeps three cameras within one USB bus's bandwidth.
 CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS = 640, 480, 15
-# True: only one camera streams at a time — each is opened, read, and closed
-# again before the next one opens. Needed while all three cameras share one
-# USB hub: the C270s reserve far more bandwidth than they use, so with the
-# Brio already streaming they open but never deliver a frame. Costs about
-# 1-1.5 s per C270 per capture (warm-up after every open). Set to False once
-# the cameras are on separate USB ports/controllers, to keep them all open.
-CAMERA_ONE_AT_A_TIME = True
-CAMERA_SETTLE_FRAMES = 4   # extra frames discarded after each open in one-at-a-time mode (~0.27 s at 15 fps)
+# How cameras share USB bandwidth:
+#   "auto" — keep every camera open and streaming at once. Cameras on the same
+#     USB port (see _camera_group) that turn out not to fit together — a
+#     camera opens but never delivers a frame while another on that port is
+#     streaming, which the C270s do because they reserve far more bandwidth
+#     than they use — make that port take turns for the rest of the run.
+#     Cameras on other ports stay open regardless.
+#   "one_at_a_time" — only one camera streams at a time, ever: the slow but
+#     sure fallback when everything shares one hub.
+CAMERA_SHARING = "auto"
+CAMERA_SETTLE_FRAMES = 4   # extra frames discarded after each open so auto-exposure settles (~0.27 s at 15 fps)
 
 # Mapping from camera device index -> a driving-relevant direction label
 # ("front", "left", "right", "back", a degree offset, or whatever string
@@ -1685,6 +1703,10 @@ CAMERA_DIRECTIONS_FILE = Path.home() / ".local" / "share" / "sparky" / "camera_d
 # automatic "which camera is that" detection over asking the operator to
 # pick the index by hand.
 _COVER_BRIGHTNESS_DROP = 15.0
+
+# Voice calibration: how long to wait for "done" before checking the cameras
+# anyway (see _voice_calibrate_camera_directions).
+CAMERA_CALIBRATION_WAIT_SEC = 10.0
 
 
 # How far each calibrated direction label points from straight ahead, in
@@ -1713,13 +1735,12 @@ def _camera_view_desc(idx: int) -> str:
     return f"{label} camera — points {abs(angle):.0f} degrees to your {side} of straight ahead"
 
 
-def _camera_ports() -> dict[int, str]:
-    """Device index -> stable USB port id, from /dev/v4l/by-path. The
-    /dev/videoN numbers can be handed out in a different order after a
-    reboot or replug, but the port path stays the same as long as each
-    camera stays plugged into the same USB port — so calibration is saved
-    by port. Empty if by-path isn't available."""
-    ports: dict[int, str] = {}
+def _camera_port_names() -> dict[int, list[str]]:
+    """Device index -> every /dev/v4l/by-path name for that camera's capture
+    node. Newer udev creates more than one per device — the classic
+    '…-usb-0:1.2:1.0-…' and a '…-usbv2-0:1.2:1.0-…' variant — so a camera
+    can have several names for the same port."""
+    names: dict[int, list[str]] = {}
     base = Path("/dev/v4l/by-path")
     try:
         for link in base.iterdir():
@@ -1727,10 +1748,43 @@ def _camera_ports() -> dict[int, str]:
                 continue
             m = re.search(r"video(\d+)$", str(link.resolve()))
             if m:
-                ports[int(m.group(1))] = link.name
+                names.setdefault(int(m.group(1)), []).append(link.name)
     except Exception:
         pass
-    return ports
+    return names
+
+
+def _normalize_port(name: str) -> str:
+    """Treat the usbv2 and classic by-path spellings of a port as the same."""
+    return name.replace("-usbv2-", "-usb-")
+
+
+def _camera_ports() -> dict[int, str]:
+    """Device index -> stable USB port id, from /dev/v4l/by-path. The
+    /dev/videoN numbers can be handed out in a different order after a
+    reboot or replug, but the port path stays the same as long as each
+    camera stays plugged into the same USB port — so calibration is saved
+    by port. Empty if by-path isn't available.
+
+    When a camera has several by-path names, always picks the same one: the
+    classic '-usb-' spelling, then alphabetical. (Taking whichever the
+    directory listing returned last used to save a camera under one name and
+    look it up under the other after a restart, losing its label.)"""
+    return {idx: min(names, key=lambda n: ("-usbv2-" in n, n))
+            for idx, names in _camera_port_names().items()}
+
+
+def _camera_group(idx: int) -> str:
+    """The USB port a camera's bandwidth comes through — cameras with the same
+    group share it. From the by-path name, drop the interface and the last hub
+    port: 'platform-X-usb-0:1.3:1.0-video-index0' -> 'platform-X-usb-0:1', so
+    two cameras behind one hub on port 1 share a group, and a camera plugged
+    straight into port 2 ('…usb-0:2:1.0…') is in a group of its own."""
+    port = _camera_ports().get(idx)
+    if not port:
+        return f"video{idx}"
+    path = re.sub(r":\d+\.\d+-video-index\d+$", "", port)   # drop interface + node
+    return path.rsplit(".", 1)[0] if "." in path.rsplit("-", 1)[-1] else path
 
 
 def _load_camera_directions() -> None:
@@ -1747,10 +1801,14 @@ def _load_camera_directions() -> None:
         return
     mapping: dict[int, str] = {}
     if isinstance(data.get("by_port"), dict):
-        port_to_idx = {port: idx for idx, port in _camera_ports().items()}
+        # A saved port matches a camera under any of its by-path names, in
+        # either the classic or usbv2 spelling.
+        port_to_idx = {_normalize_port(name): idx
+                       for idx, names in _camera_port_names().items() for name in names}
         for port, label in data["by_port"].items():
-            if port in port_to_idx:
-                mapping[port_to_idx[port]] = label
+            idx = port_to_idx.get(_normalize_port(port))
+            if idx is not None:
+                mapping[idx] = label
         for k, label in (data.get("by_index") or {}).items():
             mapping.setdefault(int(k), label)
     else:   # old format: {"<device index>": label}
@@ -1788,25 +1846,18 @@ def _camera_state(idx: int, warmup_frames: int = 2) -> Optional[tuple[float, flo
     lens getting covered pushes gain up toward its max even when the
     resulting brightness looks almost unchanged.
 
-    Goes through _get_camera_capture() (the same persistent-handle cache
-    used for navigation/view_camera frames) rather than opening its own
-    independent handle — opening a second handle to a device that's
-    already held open elsewhere would just fail as "busy" on most V4L2
-    drivers.
+    Goes through _grab_frame() (the same persistent-handle cache used for
+    navigation/view_camera frames) rather than opening its own independent
+    handle — opening a second handle to a device that's already held open
+    elsewhere would just fail as "busy" on most V4L2 drivers.
     """
     import cv2
     with _camera_lock:
-        cap = _get_camera_capture(idx)
-        if cap is None:
+        got = _grab_frame(idx, warmup_frames)
+        if got is None:
             return None
-        for _ in range(warmup_frames):
-            cap.read()
-        ret, frame = cap.read()
+        frame, cap = got
         gain = cap.get(cv2.CAP_PROP_GAIN)
-        if not ret or frame is None:
-            cap.release()
-            _camera_captures.pop(idx, None)
-            return None
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     return float(gray.mean()), float(gain)
 
@@ -1944,7 +1995,8 @@ def _voice_calibrate_camera_directions(
     speak(
         f"Starting camera calibration. I found {len(indices)} "
         f"camera{'s' if len(indices) != 1 else ''}. "
-        "I'll ask you to cover one at a time — cover it, then say done. "
+        "I'll ask you to cover one at a time — cover it, then say done, "
+        f"or just wait and I'll check after {CAMERA_CALIBRATION_WAIT_SEC:.0f} seconds. "
         "Say stop calibration any time to cancel. "
         "First, make sure none of the cameras are covered while I take a look.",
         out_dev, voice_name, rvc_model,
@@ -1953,7 +2005,7 @@ def _voice_calibrate_camera_directions(
     # The uncovered reference picture of every camera, taken once, before
     # anyone is asked to cover anything. It used to be re-taken right after
     # each "please cover the ... camera" prompt — fine when the cameras stayed
-    # open (a fraction of a second), but with CAMERA_ONE_AT_A_TIME each read
+    # open (a fraction of a second), but with cameras taking turns each read
     # takes a second or more, so the person's hand was usually already over
     # the lens and "before" and "after" both looked covered.
     baseline = {i: _camera_state(i) for i in indices}
@@ -1971,16 +2023,20 @@ def _voice_calibrate_camera_directions(
               out_dev, voice_name, rvc_model)
 
         while True:
-            audio = record_speech(in_dev, vad, timeout_sec=CONV_LISTEN_TIMEOUT)
+            # Wait for "done" — but if it isn't heard within
+            # CAMERA_CALIBRATION_WAIT_SEC (missed by the mic, or the person
+            # just didn't say it), assume the camera is covered by now and
+            # check anyway. If nothing turns out to be covered, the request
+            # is repeated below.
+            audio = record_speech(in_dev, vad, timeout_sec=CAMERA_CALIBRATION_WAIT_SEC)
             if audio is None:
-                speak(f"I didn't hear anything. Please cover the {direction} camera, then say done.",
-                      out_dev, voice_name, rvc_model)
-                continue
-
-            text = transcribe(audio, whisper)
-            if _wants_stop_calibration(text):
-                speak("Stopping camera calibration. Nothing was saved.", out_dev, voice_name, rvc_model)
-                return
+                print(f"[Camera calibration] no 'done' heard after "
+                      f"{CAMERA_CALIBRATION_WAIT_SEC:.0f} s — checking the cameras anyway", flush=True)
+            else:
+                text = transcribe(audio, whisper)
+                if _wants_stop_calibration(text):
+                    speak("Stopping camera calibration. Nothing was saved.", out_dev, voice_name, rvc_model)
+                    return
 
             after = {i: _camera_state(i) for i in remaining}
             scores = {
@@ -1999,7 +2055,7 @@ def _voice_calibrate_camera_directions(
                               for i, s in scores.items()),
                   flush=True)
             if drop < _COVER_BRIGHTNESS_DROP:
-                speak(f"I couldn't tell which camera was covered. Please cover the {direction} "
+                speak(f"None of the cameras look covered yet. Please cover the {direction} "
                       "camera completely, then say done.", out_dev, voice_name, rvc_model)
                 continue
 
@@ -2076,20 +2132,30 @@ def _camera_report() -> list[str]:
         who = (f"/dev/video{idx} '{_camera_name(idx) or 'unknown'}' "
                f"[{_camera_label(idx)}] port {ports.get(idx, '?')}")
         with _camera_lock:
-            cap = _get_camera_capture(idx)
-            if cap is None:
-                lines.append(f"{who}: FAILED to open (busy, unplugged, or no permission — check the video group)")
+            got = _grab_frame(idx)
+            if got is None:
+                lines.append(f"{who}: FAILED — no frame (busy, unplugged, no permission "
+                             "(video group), or not enough USB bandwidth even on its own)")
                 continue
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                cap.release()
-                _camera_captures.pop(idx, None)
-                lines.append(f"{who}: opened but FAILED to deliver a frame (often USB bandwidth — try another port or hub)")
-                continue
+            frame, cap = got
             fourcc = int(cap.get(cv2.CAP_PROP_FOURCC))
             fmt = "".join(chr((fourcc >> (8 * i)) & 0xFF) for i in range(4)).strip("\x00") or "?"
         h, w = frame.shape[:2]
         lines.append(f"{who}: OK {w}x{h} {fmt}")
+    # Which cameras share a USB port, and whether they had to take turns.
+    groups: dict[str, list[int]] = {}
+    for idx in _find_camera_indices():
+        groups.setdefault(_camera_group(idx), []).append(idx)
+    for group, members in groups.items():
+        if CAMERA_SHARING == "one_at_a_time":
+            how = "one at a time (CAMERA_SHARING)"
+        elif _camera_all_take_turns:
+            how = "taking turns with every camera (not enough bandwidth on the controller)"
+        elif group in _camera_exclusive_groups:
+            how = "taking turns (not enough bandwidth for all at once)"
+        else:
+            how = "streaming together"
+        lines.append(f"USB port {group}: cameras {members} — {how}")
     return lines
 
 
@@ -2111,6 +2177,23 @@ _camera_lock = threading.Lock()
 # Persistent, already-open cv2.VideoCapture handles, keyed by device index —
 # see _get_camera_capture(). Only ever touched while holding _camera_lock.
 _camera_captures: dict = {}
+
+# USB port groups (_camera_group) found not to fit more than one stream at a
+# time; their cameras take turns from then on (see _grab_frame). Learned while
+# running in CAMERA_SHARING="auto"; only touched while holding _camera_lock.
+_camera_exclusive_groups: set[str] = set()
+# Set when even that isn't enough (see _grab_frame): every camera takes turns.
+_camera_all_take_turns = False
+
+
+def _must_take_turns_with(idx: int) -> list[int]:
+    """The open cameras that have to be closed before *idx* can stream."""
+    if CAMERA_SHARING == "one_at_a_time" or _camera_all_take_turns:
+        return [i for i in _camera_captures if i != idx]
+    group = _camera_group(idx)
+    if group in _camera_exclusive_groups:
+        return [i for i in _camera_captures if i != idx and _camera_group(i) == group]
+    return []
 
 
 def _get_camera_capture(idx: int):
@@ -2137,13 +2220,11 @@ def _get_camera_capture(idx: int):
     if cap is not None:
         cap.release()
         del _camera_captures[idx]
-    if CAMERA_ONE_AT_A_TIME:
-        # Free the shared USB bandwidth first: close every other camera so
-        # this one is the only stream. The same camera asked for again
-        # (e.g. several view_camera calls) stays open; switching costs one
-        # open + warm-up.
-        for other in list(_camera_captures):
-            _camera_captures.pop(other).release()
+    # Free the shared USB bandwidth first, where this camera has to take turns
+    # (see CAMERA_SHARING). The same camera asked for again stays open;
+    # switching costs one open + warm-up.
+    for other in _must_take_turns_with(idx):
+        _camera_captures.pop(other).release()
     cap = cv2.VideoCapture(idx, cv2.CAP_V4L2)
     if not cap.isOpened():
         cap.release()
@@ -2164,14 +2245,53 @@ def _get_camera_capture(idx: int):
     # stopped. Best-effort: ignored by backends that don't support it.
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     _warm_up_camera(cap)
-    if CAMERA_ONE_AT_A_TIME:
-        # Cameras are reopened for nearly every capture in this mode, so give
-        # auto-exposure a few more frames after the first non-black one —
-        # otherwise the LLM tends to get a dark, still-adjusting image.
-        for _ in range(CAMERA_SETTLE_FRAMES):
-            cap.read()
+    # Give auto-exposure a few more frames after the first non-black one —
+    # otherwise the LLM tends to get a dark, still-adjusting image. Matters
+    # most for cameras that take turns, which are reopened for every capture.
+    for _ in range(CAMERA_SETTLE_FRAMES):
+        cap.read()
     _camera_captures[idx] = cap
     return cap
+
+
+def _grab_frame(idx: int, warmup_frames: int = 0):
+    """Read one frame from camera *idx*. Returns (frame, capture) or None.
+    Must be called while holding _camera_lock.
+
+    This is where CAMERA_SHARING="auto" learns: if the camera opens but
+    delivers nothing while another camera on the same USB port is streaming,
+    that port doesn't have the bandwidth for both, so it's switched to taking
+    turns for the rest of the run and the read is retried at once with the
+    others on that port closed. A failed camera is released so the next call
+    retries a fresh open instead of staying marked dead."""
+    global _camera_all_take_turns
+    while True:
+        cap = _get_camera_capture(idx)
+        if cap is None:
+            return None
+        for _ in range(warmup_frames):
+            cap.read()
+        ok, frame = cap.read()
+        if ok and frame is not None:
+            return frame, cap
+        cap.release()
+        _camera_captures.pop(idx, None)
+        if CAMERA_SHARING != "auto" or _camera_all_take_turns or not _camera_captures:
+            return None   # nothing else is streaming — sharing isn't the problem
+        group = _camera_group(idx)
+        same_port = [i for i in _camera_captures if _camera_group(i) == group]
+        if same_port and group not in _camera_exclusive_groups:
+            # First: the cameras on this USB port take turns.
+            _camera_exclusive_groups.add(group)
+            print(f"[Cameras: USB port {group} can't stream {len(same_port) + 1} cameras at "
+                  "once — those cameras will take turns]", flush=True)
+        else:
+            # Last resort: ports on the same USB controller can still share
+            # its bandwidth, so every camera takes turns from now on.
+            _camera_all_take_turns = True
+            print("[Cameras: still no frame with other USB ports streaming — all cameras "
+                  "will take turns]", flush=True)
+        # Retry now that the conflicting cameras will be closed first.
 
 
 def _warm_up_camera(cap, max_frames: int = 60, max_seconds: float = 2.5) -> None:
@@ -2206,16 +2326,10 @@ def _capture_camera_frame(warmup_frames: int = 2) -> Optional[tuple[bytes, str]]
     if device_idx is None:
         return None
     with _camera_lock:
-        cap = _get_camera_capture(device_idx)
-        if cap is None:
+        got = _grab_frame(device_idx, warmup_frames)
+        if got is None:
             return None
-        for _ in range(warmup_frames):
-            cap.read()
-        ret, frame = cap.read()
-        if not ret or frame is None:
-            cap.release()
-            _camera_captures.pop(device_idx, None)
-            return None
+        frame = got[0]
     _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
     raw = buf.tobytes()
     b64 = base64.b64encode(raw).decode()
@@ -2244,20 +2358,13 @@ def _capture_camera_frames(
     frames: list[tuple[int, bytes, str]] = []
     with _camera_lock:
         for idx in (indices if indices is not None else _find_camera_indices()):
-            cap = _get_camera_capture(idx)
-            if cap is None:
+            # _grab_frame releases a camera that fails (so the next cycle
+            # retries a fresh open) and makes its USB port take turns if it
+            # failed because another camera there was hogging the bandwidth.
+            got = _grab_frame(idx, warmup_frames)
+            if got is None:
                 continue
-            for _ in range(warmup_frames):
-                cap.read()
-            ret, frame = cap.read()
-            if not ret or frame is None:
-                # Reading failed on an already-open handle — the camera may
-                # have dropped off the bus. Release it now so the next
-                # cycle's _get_camera_capture() retries a fresh open
-                # instead of repeatedly failing on a dead handle.
-                cap.release()
-                _camera_captures.pop(idx, None)
-                continue
+            frame = got[0]
             _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
             raw = buf.tobytes()
             b64 = base64.b64encode(raw).decode()
@@ -2307,15 +2414,10 @@ def _tool_view_camera(question: str, camera: Optional[str] = None) -> str:
         return err
 
     with _camera_lock:
-        cap = _get_camera_capture(device_idx)
-        if cap is None:
-            return f"Camera unavailable: {_camera_label(device_idx)}."
-
-        ret, frame = cap.read()
-        if not ret or frame is None:
-            cap.release()
-            _camera_captures.pop(device_idx, None)
+        got = _grab_frame(device_idx)
+        if got is None:
             return f"Failed to capture image from {_camera_label(device_idx)}."
+        frame = got[0]
 
     _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
     b64 = base64.b64encode(buf.tobytes()).decode()
@@ -2397,6 +2499,33 @@ def _strip_think(text: str) -> str:
 _STOP_RE = re.compile(r"\bstop\b", re.IGNORECASE)
 
 
+def _note_spoken(recent_spoken: list[str], sentence: str) -> None:
+    """Record a sentence about to be spoken, keeping the last two — the
+    interrupt listener checks these to recognise its own voice."""
+    recent_spoken.append(sentence.lower())
+    del recent_spoken[:-2]
+
+
+def _is_own_echo(heard: str, recent_spoken: list[str]) -> bool:
+    """True if a "stop" the mic heard is really Sparky's own voice coming back
+    through the speaker, so it shouldn't interrupt.
+
+    - Any of the recently spoken sentences (the current one and the one
+      before — the listener's 1.5 s window often still holds the end of the
+      previous sentence) contains "stop" itself.
+    - Or most of what was heard, apart from "stop", is words Sparky just said:
+      the mic is mostly picking up its own speech and Whisper misheard a word
+      as "stop".
+    A bare "stop" from a person, over speech without that word, still counts."""
+    if any(_STOP_RE.search(s) for s in recent_spoken):
+        return True
+    words = [w for w in _normalize_speech(heard).split() if w != "stop"]
+    if not words:
+        return False
+    spoken = set(_normalize_speech(" ".join(recent_spoken)).split())
+    return sum(w in spoken for w in words) / len(words) >= 0.6
+
+
 def _listen_for_interrupt(
     stop_audio: threading.Event,
     user_stopped: threading.Event,
@@ -2474,7 +2603,7 @@ def _listen_for_interrupt(
                         heard = ""
                     if heard:
                         print(f"\r[Listening: '{heard}']          ", end="", flush=True)
-                    if heard and _STOP_RE.search(heard) and not _STOP_RE.search(speaking_text[0]):
+                    if heard and _STOP_RE.search(heard) and not _is_own_echo(heard, speaking_text):
                         print(f"\n[Heard '{heard}' → stopping]", flush=True)
                         user_stopped.set()
                         stop_audio.set()
@@ -2507,7 +2636,7 @@ def _stream_and_speak(
 
     stop_audio    = threading.Event()
     user_stopped  = threading.Event()
-    speaking_text = [""]   # mutable cell so the listener sees the current sentence
+    speaking_text = [""]   # the last couple of spoken sentences, shared with the listener (see _note_spoken)
     listener: Optional[threading.Thread] = None
     if _in_dev is not None and _vad is not None and _whisper is not None:
         listener = threading.Thread(
@@ -2573,7 +2702,7 @@ def _stream_and_speak(
                 sentence  = speak_buf[: best + 1].strip()
                 speak_buf = speak_buf[best + 1:]
                 if sentence:
-                    speaking_text[0] = sentence.lower()
+                    _note_spoken(speaking_text, sentence)
                     print(f"  Assistant: {sentence}")
                     speak(sentence, out_dev, voice_name, rvc_model, stop_event=stop_audio)
                     spoke_anything = True
@@ -2585,7 +2714,7 @@ def _stream_and_speak(
 
         if not user_stopped.is_set() and speak_buf.strip():
             sentence = speak_buf.strip()
-            speaking_text[0] = sentence.lower()
+            _note_spoken(speaking_text, sentence)
             print(f"  Assistant: {sentence}")
             speak(sentence, out_dev, voice_name, rvc_model, stop_event=stop_audio)
             spoke_anything = True
@@ -2598,6 +2727,26 @@ def _stream_and_speak(
             listener.join(timeout=1.0)
 
     return full_raw, tool_calls, user_stopped.is_set()
+
+
+# Everything up to the last sentence ending: . ! or ? (plus any closing quote
+# or bracket) followed by whitespace or the end, so "3.5" doesn't count.
+_COMPLETE_SENTENCES_RE = re.compile(r"^.*[.!?][\"'”’)\]]*(?=\s|$)", re.DOTALL)
+
+
+def _remember_reply(history: list[dict], reply: str) -> None:
+    """Add a spoken reply to the chat history — but only its complete
+    sentences. A reply cut off mid-sentence (the person said "stop", or the
+    stream just ended) used to go into the history as a fragment like "Why
+    did the". The model copies the pattern of its own earlier replies, so a
+    few fragments made it start answering with one or two words — each one
+    another fragment — until every reply was cut off. If there's no complete
+    sentence at all, nothing is stored for this turn."""
+    m = _COMPLETE_SENTENCES_RE.match(reply.strip())
+    if m:
+        history.append({"role": "assistant", "content": m.group(0)})
+    elif reply.strip():
+        print(f"[Not keeping cut-off reply in history: {reply.strip()[:60]!r}]", flush=True)
 
 
 def _trim_history(history: list[dict], max_messages: int = CHAT_HISTORY_MAX_MESSAGES) -> None:
@@ -2652,12 +2801,12 @@ def llm_reply(
 
         # ── User said "stop" → halt immediately, drop any pending tool calls ───
         if interrupted:
-            history.append({"role": "assistant", "content": clean})
+            _remember_reply(history, clean)
             return clean
 
         # ── No tool calls → done ──────────────────────────────────────────────
         if not pending:
-            history.append({"role": "assistant", "content": clean})
+            _remember_reply(history, clean)
             return clean
 
         # ── Tool calls → execute and loop back ────────────────────────────────
@@ -3186,7 +3335,9 @@ def _sensor_snapshot(indices: Optional[list[int]] = None) -> Optional[tuple[list
     frames = _capture_camera_frames(warmup_frames=2, indices=indices)
     expected = len(indices) if indices is not None else len(_find_camera_indices())
     print(f"[Cameras: {len(frames)} of {expected} captured in {time.monotonic() - t0:.1f} s"
-          + (" — one at a time" if CAMERA_ONE_AT_A_TIME else "") + "]", flush=True)
+          + (" — one at a time" if CAMERA_SHARING == "one_at_a_time" or _camera_all_take_turns
+             else " — some USB ports taking turns" if _camera_exclusive_groups
+             else " — all streaming") + "]", flush=True)
     if not frames:
         return None
 
@@ -3407,7 +3558,7 @@ def _roam_navigate_step(client: OpenAI, paused: Callable[[], bool]) -> bool:
     picks the safer side from those; mid-scan the committed direction is
     reused without re-checking the sides, so it can't wiggle. Only capturing
     the side cameras when actually turning also keeps ordinary forward steps
-    fast with CAMERA_ONE_AT_A_TIME. Each image is captioned with where its
+    fast when cameras have to take turns. Each image is captioned with where its
     camera points (_camera_view_desc).
 
     Uses _EXPLORE_SYSTEM_PROMPT — a minimal, navigation-only prompt, not the
