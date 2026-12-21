@@ -917,31 +917,46 @@ def _tool_search_wikipedia(query: str) -> str:
 
         archive = _zr.Archive(str(zim_path))
 
-        # Full-text search first
-        entry_path = None
-        if archive.has_fulltext_index:
-            s = _Searcher(archive).search(_Query().set_query(query))
-            results = list(s.getResults(0, 1))
-            if results:
-                entry_path = results[0]
-
-        # Fall back to direct title lookup
-        if entry_path is None:
-            for candidate in (query, query.replace(" ", "_")):
-                for prefix in ("A/", ""):
-                    try:
-                        archive.get_entry_by_path(f"{prefix}{candidate}")
-                        entry_path = f"{prefix}{candidate}"
-                        break
-                    except KeyError:
-                        pass
-                if entry_path:
+        # Exact article title first. Paths are the title with underscores
+        # and a capital first letter ("pi" -> "Pi"). The full-text search
+        # ranks list articles and loose matches first ("Pi" found a list of
+        # astronomers who are "PIs"), so it's only used when no article has
+        # that title.
+        entry = None
+        q = query.strip()
+        titles: list[str] = []
+        for t in (q, q[:1].upper() + q[1:], q.title()):
+            t = t.replace(" ", "_")
+            if t and t not in titles:
+                titles.append(t)
+        for t in titles:
+            for prefix in ("A/", ""):
+                try:
+                    entry = archive.get_entry_by_path(f"{prefix}{t}")
                     break
+                except KeyError:
+                    pass
+            if entry is not None:
+                break
 
-        if entry_path is None:
+        # Then the full-text search.
+        if entry is None and archive.has_fulltext_index:
+            s = _Searcher(archive).search(_Query().set_query(query))
+            # Newer libzim renamed getResults to get_results and returns
+            # SearchResult objects (with .path) instead of plain paths.
+            get_results = getattr(s, "get_results", None) or s.getResults
+            results = list(get_results(0, 1))
+            if results:
+                entry = archive.get_entry_by_path(getattr(results[0], "path", results[0]))
+
+        if entry is None:
             return f"No Wikipedia article found for '{query}'."
 
-        entry = archive.get_entry_by_path(entry_path)
+        # A title like "MIT" is usually a redirect to the real article.
+        for _ in range(5):
+            if not getattr(entry, "is_redirect", False):
+                break
+            entry = entry.get_redirect_entry()
         html  = bytes(entry.get_item().content).decode("utf-8", errors="replace")
 
         soup = _BS(html, "html.parser")
