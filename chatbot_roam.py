@@ -101,9 +101,14 @@ ROAM_NAV_LLM_TIMEOUT = 15.0    # seconds before a hung navigation LLM call is ab
 # Front-facing LaserCAN distance sensor, published by the robot code over NT.
 # Its value is in millimetres (a robot parked ~2.9 m from a wall reads ~2870).
 ROAM_LASER_TOPIC     = "/SmartDashboard/LaserCAN Distance"
+# Published by the robot alongside the distance (see _laser_state): the
+# LaserCAN measurement status — 0 valid, 1 noise issue, 2 weak signal,
+# 4 out of bounds, 7 wraparound (2, 4 and 7 all mean nothing in range) — or -1 for no
+# measurement at all (sensor unplugged or a CAN fault).
+ROAM_LASER_STATUS_TOPIC = "/SmartDashboard/LaserCAN Status"
 ROAM_LASER_TO_M      = 0.001   # sensor units -> metres
 ROAM_LASER_STOP_M    = 1.0     # forward moves are refused / cut short when something is this close ahead
-ROAM_LASER_STALE_SEC = 1.5     # a reading unchanged this long = nothing in range (see _front_distance_m)
+ROAM_LASER_STALE_SEC = 1.5     # a reading unchanged this long = nothing in range (see _laser_state)
 ROAM_LASER_FAR_M     = 2.0     # what "nothing in range" is described as: more than ~2-3 m
 # WPILib's standard driver-station state bitmask, published by every robot.
 ROAM_DS_CONTROL_TOPIC = "/FMSInfo/FMSControlData"
@@ -405,7 +410,10 @@ _EXPLORE_SYSTEM_PROMPT = (
     "only ever confirm what the cameras show — never replace them. When it "
     "says nothing is in range, that only means the beam isn't hitting "
     f"anything within about {ROAM_LASER_FAR_M:.0f}-3 m: the laser reports clear, "
-    "but the path is only safe if the cameras also show it's clear. If the "
+    "but the path is only safe if the cameras also show it's clear. When it "
+    "says it's UNSURE, it's getting a reflection it can't measure — possibly "
+    "something close and dark or shiny — so be extra careful with the front "
+    "camera before moving forward. If the "
     "cameras show an obstacle the laser doesn't, trust the cameras. "
     f"Forward is refused under {ROAM_LASER_STOP_M} m and a forward move stops "
     "early if anything gets that close, so a short forward move near an "
@@ -1267,8 +1275,10 @@ def _init_networktables() -> dict:
     _nt_state["omega"] = table.getDoubleTopic("cmd_omega").publish()
     _nt_state["seq"]   = table.getIntegerTopic("cmd_seq").publish()
     _nt_state["seq_n"] = 0
-    # NaN default = "never received a reading" (see _front_distance_m).
+    # NaN default = "never received a reading" (see _laser_state).
     _nt_state["laser"] = inst.getDoubleTopic(ROAM_LASER_TOPIC).subscribe(float("nan"))
+    # NaN default = robot code that doesn't publish a status (see _laser_state).
+    _nt_state["laser_status"] = inst.getDoubleTopic(ROAM_LASER_STATUS_TOPIC).subscribe(float("nan"))
     # -1 default = "never received" (see _robot_drive_block).
     _nt_state["ds"]    = inst.getIntegerTopic(ROAM_DS_CONTROL_TOPIC).subscribe(-1)
     for axis in ("Yaw", "Pitch", "Roll"):
@@ -1318,54 +1328,104 @@ def _robot_drive_block() -> Optional[str]:
 
 
 # time.monotonic() of the last time the laser value changed (see
-# _front_distance_m); None until the first value arrives.
+# _laser_state); None until the first value arrives.
 _laser_last_change: Optional[float] = None
 
 
-def _front_distance_m() -> Optional[float]:
-    """Distance in metres to whatever is straight ahead, from the robot's
-    front LaserCAN:
-      - a number: a live reading;
-      - math.inf: nothing in range — the reading has gone stale or is
-        non-positive (see below). Treated as open space: something unknown,
-        more than about 2-3 m away, so forward is allowed;
-      - None: no reading at all (not connected, or never published).
-        Forward is refused — the sensor may not even be there.
+_LASER_STATUS_NAMES = {1: "noise issue", 2: "weak signal", 7: "wraparound"}
 
-    NT only delivers a value when it changes, and a live LaserCAN reading
-    always jitters by a few millimetres several times a second. So a value
-    that hasn't changed for ROAM_LASER_STALE_SEC means the robot stopped
-    updating it — which is what happens when nothing is within range."""
+
+def _laser_state() -> tuple[str, Optional[float]]:
+    """The robot's front LaserCAN, as (state, distance in metres):
+      - ("live", d):      a valid measurement, d metres straight ahead;
+      - ("clear", inf):   nothing in range (weak signal, out of bounds or
+                          wraparound). Open space — something unknown, more
+                          than about 2-3 m away — so forward is allowed;
+      - ("unsure", inf):  the sensor sees something but can't measure it
+                          (a noise issue, e.g. bright light) — maybe a dark,
+                          shiny or angled surface up close. The laser can't
+                          gate forward moves then, so the camera decides;
+      - ("fault", None):  the robot reports no measurement at all (LaserCAN
+                          unplugged or a CAN fault). Forward is refused;
+      - ("none", None):   no reading (not connected, or never published).
+                          Forward is refused.
+
+    Current robot code publishes "LaserCAN Status" every loop alongside the
+    distance (-1 when it isn't a valid measurement), so the status says
+    exactly which case this is. NT only delivers a value when it changes, so
+    an unchanged status or distance is simply still current — no staleness
+    check is needed (a robot that stops publishing drops off NT altogether).
+
+    Older robot code publishes only valid distances and nothing else, so there
+    an unchanged value is all there is to go on: a live reading always jitters
+    by a few millimetres several times a second, so a value unchanged for
+    ROAM_LASER_STALE_SEC means the robot stopped updating it — treated as
+    nothing in range (though it can't tell that apart from the other cases)."""
     import math
     global _laser_last_change
     try:
         nt = _init_networktables()
     except Exception:
-        return None
+        return "none", None
     if not nt["inst"].isConnected():
-        return None
+        return "none", None
     if nt["laser"].readQueue():          # any change since we last looked
         _laser_last_change = time.monotonic()
     v = nt["laser"].get()
+    status = nt["laser_status"].get()
+    if status == status:                 # robot publishes a status
+        status = int(status)
+        if status == -1:
+            return "fault", None
+        # Out of bounds, weak signal and wraparound all mean nothing within
+        # range: on the robot, open space reads as weak signal (2) nearly
+        # every time, and almost never as out of bounds (4); wraparound (7)
+        # is a target beyond the sensor's range.
+        if status in (2, 4, 7):
+            return "clear", math.inf
+        if status == 0 and v > 0:
+            return "live", v * ROAM_LASER_TO_M
+        # Noise issue / unknown code — or a valid status
+        # whose distance hasn't arrived yet.
+        return "unsure", math.inf
+    # Older robot code: distance only.
     if v != v:                           # NaN: never published
-        return None
+        return "none", None
     if v <= 0:                           # out-of-range / invalid marker
-        return math.inf
+        return "clear", math.inf
     if _laser_last_change is None or time.monotonic() - _laser_last_change > ROAM_LASER_STALE_SEC:
-        return math.inf
-    return v * ROAM_LASER_TO_M
+        return "clear", math.inf
+    return "live", v * ROAM_LASER_TO_M
 
 
-def _laser_text(d: Optional[float]) -> str:
-    """How a laser reading is described to the LLMs."""
-    import math
-    if d is None:
+def _laser_status_name() -> str:
+    """The robot's LaserCAN status as words, for an "unsure" reading."""
+    try:
+        s = _init_networktables()["laser_status"].get()
+    except Exception:
+        return "unknown status"
+    return _LASER_STATUS_NAMES.get(int(s), f"status {int(s)}") if s == s else "unknown status"
+
+
+def _laser_text(state: tuple[str, Optional[float]]) -> str:
+    """How a laser reading (_laser_state) is described to the LLMs."""
+    kind, d = state
+    if kind == "fault":
+        return ("Front laser: the robot reports the sensor isn't measuring (unplugged "
+                "or a CAN fault) — forward moves will be refused until it reports.")
+    if kind == "none":
         return "Front laser: no reading — forward moves will be refused until it reports."
-    if math.isinf(d):
+    if kind == "clear":
         return (f"Front laser: nothing in range — its narrow beam straight ahead isn't "
                 f"hitting anything within about {ROAM_LASER_FAR_M:.0f}-3 m. That only "
                 "means the laser itself reports clear; it does NOT mean the path is "
                 "safe. Check the camera views for anything the beam misses.")
+    if kind == "unsure":
+        return ("Front laser: UNSURE — it's getting a reflection but can't measure it "
+                f"({_laser_status_name()}). There may be something close ahead that it "
+                "can't see well (dark, shiny or angled), so the laser can't tell you "
+                "whether forward is safe: look carefully at the front camera and only "
+                "move forward if it clearly shows open space.")
     return f"Front laser: {d:.2f} m to the nearest thing straight ahead."
 
 
@@ -1411,13 +1471,19 @@ def _tool_read_gyro() -> str:
 
 
 def _tool_read_distance_sensor() -> str:
-    d = _front_distance_m()
+    kind, d = _laser_state()
+    if kind == "fault":
+        return ("The robot says the front distance sensor isn't measuring at all — it may "
+                "be unplugged or have a CAN fault.")
     if d is None:
         if not _robot_connected():
             return f"Can't read the distance sensor: not connected to the robot ({ROBOT_NT_HOST})."
         return "The front distance sensor isn't giving a reading right now."
-    import math
-    if math.isinf(d):
+    if kind == "unsure":
+        return ("The front laser is getting a reflection but can't measure it "
+                f"({_laser_status_name()}) — there may be something close ahead that's "
+                "hard for it to see, like a dark or shiny surface.")
+    if kind == "clear":
         return (f"The front laser has nothing in range: its narrow beam straight ahead "
                 f"isn't hitting anything within about {ROAM_LASER_FAR_M:.0f} to 3 meters. "
                 "It can still miss things off to the sides, low down, or thin.")
@@ -1624,7 +1690,10 @@ def _tool_drive_robot(
     # drive forward blind.
     checks_front = vx > 0.0
     if checks_front:
-        d = _front_distance_m()
+        kind, d = _laser_state()
+        if kind == "fault":
+            return ("Didn't move forward: the robot says the front laser isn't measuring "
+                    "(unplugged or a CAN fault), so I can't tell what's ahead.")
         if d is None:
             return "Didn't move forward: the front laser isn't giving a reading, so I can't tell what's ahead."
         if d < ROAM_LASER_STOP_M:
@@ -1645,9 +1714,10 @@ def _tool_drive_robot(
         if block:
             break
         if checks_front:
-            d = _front_distance_m()
+            kind, d = _laser_state()
             if d is None or d < ROAM_LASER_STOP_M:
-                laser_stop = ("lost the front laser reading" if d is None
+                laser_stop = ("the front laser stopped measuring" if kind == "fault"
+                              else "lost the front laser reading" if d is None
                               else f"something came within {d:.2f} m ahead")
                 break
         _publish(vx, vy, omega)
@@ -3357,13 +3427,18 @@ def _sensor_snapshot(indices: Optional[list[int]] = None) -> Optional[tuple[list
         images.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
     labels = "; ".join(_camera_view_desc(idx) for idx, _, _ in frames)
 
-    ahead = _front_distance_m()
-    laser = _laser_text(ahead)
+    state = _laser_state()
+    kind, ahead = state
+    laser = _laser_text(state)
     # Logged on every decision so the debug page shows what the LLM was told.
-    if ahead is None:
+    if kind == "fault":
+        print("[Laser: sensor not measuring (unplugged or CAN fault) — forward refused]", flush=True)
+    elif kind == "none":
         print("[Laser: no reading]", flush=True)
-    elif math.isinf(ahead):
-        print("[Laser: nothing in range (stale or out of range) — laser reports clear; camera decides]", flush=True)
+    elif kind == "clear":
+        print("[Laser: nothing in range — laser reports clear; camera decides]", flush=True)
+    elif kind == "unsure":
+        print(f"[Laser: unsure ({_laser_status_name()}) — camera decides]", flush=True)
     else:
         print(f"[Laser: {ahead:.2f} m]", flush=True)
 
