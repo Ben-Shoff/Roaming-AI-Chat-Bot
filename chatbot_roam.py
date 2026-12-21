@@ -60,6 +60,10 @@ def _find_llm_url() -> str:
 LLM_BASE_URL     = _find_llm_url()
 LLM_MODEL        = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
 WIKIPEDIA_ZIM_PATH = "~/Downloads/wikipedia_en_all_mini_2026-09.zim"
+# Run once at startup to set the speaker volume (see _set_speaker_volume):
+# the P10S USB speaker's PCM control at 50%, unmuted. Empty list = leave the
+# volume alone.
+SPEAKER_VOLUME_CMD = ["amixer", "-c", "P10S", "sset", "PCM", "50%", "unmute"]
 
 # ── Roam Mode / swerve drive (NetworkTables) ───────────────────────────────────
 def _find_robot_nt_host() -> str:
@@ -1851,6 +1855,14 @@ def _tool_drive_robot(
     return summary
 
 
+# Set when roam mode is exiting (see _shutdown_background_threads). The
+# background threads that call into C++ libraries — the frame grabber
+# (OpenCV), the motion thread (ntcore) and camera opens — stop at the next
+# chance instead of being abandoned mid-call, which made Python's exit abort
+# with "FATAL: exception not rethrown".
+_SHUTTING_DOWN = threading.Event()
+
+
 # Every drive command goes through here — _tool_drive_robot's own loop and
 # the motion controller's thread both publish — so cmd_seq always goes up by
 # exactly one per command, even with two threads publishing.
@@ -2028,6 +2040,8 @@ class _MotionController:
     # ── internals ───────────────────────────────────────────────────────────
     def _ensure_thread(self) -> None:
         with self._thread_lock:
+            if _SHUTTING_DOWN.is_set():
+                return
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, daemon=True, name="motion")
                 self._thread.start()
@@ -2093,7 +2107,7 @@ class _MotionController:
 
     def _run(self) -> None:
         dt = ROAM_CMD_REFRESH_SEC
-        while True:
+        while not _SHUTTING_DOWN.is_set():
             time.sleep(dt)
             try:
                 # Published under the lock, so a stop() can't slip in between
@@ -2715,6 +2729,19 @@ _camera_exclusive_groups: set[str] = set()
 # Set when even that isn't enough (see _grab_frame): every camera takes turns.
 _camera_all_take_turns = False
 
+# The last image captured from each camera for an LLM — a navigation step,
+# a side check, a chat drive check or view_camera — exactly as it was sent:
+# device index -> (jpeg_bytes, time.time()). Shown on the debug page
+# (start_debug_dashboard), so you can see what the AI was looking at.
+_debug_captures: dict = {}
+_debug_captures_lock = threading.Lock()
+
+
+def _debug_note_capture(idx: int, jpeg: bytes) -> None:
+    with _debug_captures_lock:
+        _debug_captures[idx] = (jpeg, time.time())
+
+
 # Newest frame from each streaming camera, kept current by the frame grabber
 # thread (_start_frame_grabber): device index -> (frame, time.monotonic()).
 # Lets a navigation snapshot use a frame that's already there instead of
@@ -2723,6 +2750,7 @@ _camera_all_take_turns = False
 _camera_latest: dict = {}
 CAMERA_FRESH_SEC = 0.15   # a grabbed frame at most this old counts as current (15 fps = 0.067 s apart)
 _frame_grabber_started = False
+_frame_grabber_thread: Optional[threading.Thread] = None   # joined on exit (_shutdown_background_threads)
 
 
 def _grabbable(idx: int) -> bool:
@@ -2731,7 +2759,8 @@ def _grabbable(idx: int) -> bool:
     closed for each capture (see CAMERA_SHARING), so they're left alone.
     Must be called while holding _camera_lock."""
     cap = _camera_captures.get(idx)
-    return (cap is not None and CAMERA_SHARING == "auto" and not _camera_all_take_turns
+    return (cap is not None and not _SHUTTING_DOWN.is_set()
+            and CAMERA_SHARING == "auto" and not _camera_all_take_turns
             and _camera_group(idx) not in _camera_exclusive_groups)
 
 
@@ -2740,13 +2769,13 @@ def _start_frame_grabber() -> None:
     cameras that are already open (the first snapshot opens them) and never
     opens, closes or re-negotiates one — failures are left to _grab_frame,
     which the snapshot falls back to whenever there's no fresh frame."""
-    global _frame_grabber_started
+    global _frame_grabber_started, _frame_grabber_thread
     if _frame_grabber_started:
         return
     _frame_grabber_started = True
 
     def _loop() -> None:
-        while True:
+        while not _SHUTTING_DOWN.is_set():
             got_any = False
             with _camera_lock:
                 indices = [i for i in list(_camera_captures) if _grabbable(i)]
@@ -2769,7 +2798,37 @@ def _start_frame_grabber() -> None:
             if not got_any:
                 time.sleep(0.05)
 
-    threading.Thread(target=_loop, daemon=True, name="frame-grabber").start()
+    _frame_grabber_thread = threading.Thread(target=_loop, daemon=True, name="frame-grabber")
+    _frame_grabber_thread.start()
+
+
+def _shutdown_background_threads(*threads: Optional[threading.Thread]) -> None:
+    """Wind down the background threads before Python exits (see
+    _SHUTTING_DOWN): wait for the frame grabber, the motion thread and any
+    *threads* given (the explore thread) to finish the call they're in, then
+    release the cameras. A thread Python abandons at exit while it's inside
+    OpenCV or ntcore makes the process abort with "FATAL: exception not
+    rethrown" instead of exiting cleanly."""
+    _SHUTTING_DOWN.set()
+    deadline = time.monotonic() + 5.0
+    for t in (*threads, _frame_grabber_thread, _motion._thread):
+        if t is not None and t.is_alive():
+            t.join(timeout=max(0.1, deadline - time.monotonic()))
+    if _camera_lock.acquire(timeout=max(0.1, deadline - time.monotonic())):
+        try:
+            for cap in _camera_captures.values():
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+            _camera_captures.clear()
+            _camera_latest.clear()
+        finally:
+            _camera_lock.release()
+    stuck = [t.name for t in (*threads, _frame_grabber_thread, _motion._thread)
+             if t is not None and t.is_alive()]
+    if stuck:
+        print(f"[Exit: still running after 5 s: {', '.join(stuck)}]", flush=True)
 
 
 def _must_take_turns_with(idx: int) -> list[int]:
@@ -2800,6 +2859,8 @@ def _get_camera_capture(idx: int):
     fresh open instead of the device staying marked dead forever.
     """
     import cv2
+    if _SHUTTING_DOWN.is_set():
+        return None   # exiting — the cameras have been (or are being) released
     cap = _camera_captures.get(idx)
     if cap is not None and cap.isOpened():
         return cap
@@ -2918,6 +2979,7 @@ def _capture_camera_frame(warmup_frames: int = 2) -> Optional[tuple[bytes, str]]
         frame = got[0]
     _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
     raw = buf.tobytes()
+    _debug_note_capture(device_idx, raw)
     b64 = base64.b64encode(raw).decode()
     return raw, b64
 
@@ -2960,6 +3022,7 @@ def _capture_camera_frames(
                 frame = got[0]
             _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
             raw = buf.tobytes()
+            _debug_note_capture(idx, raw)
             b64 = base64.b64encode(raw).decode()
             frames.append((idx, raw, b64))
     return frames
@@ -3013,6 +3076,7 @@ def _tool_view_camera(question: str, camera: Optional[str] = None) -> str:
         frame = got[0]
 
     _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    _debug_note_capture(device_idx, buf.tobytes())
     b64 = base64.b64encode(buf.tobytes()).decode()
 
     client = OpenAI(base_url=LLM_BASE_URL, api_key="none")
@@ -3849,6 +3913,9 @@ def roam_main(
             _tool_drive_robot("stop")
         except Exception:
             pass
+        # Let the explore, motion and frame-grabber threads finish what
+        # they're doing and release the cameras, so exiting doesn't abort.
+        _shutdown_background_threads(explorer)
 
 
 def _person_visible(client: OpenAI) -> bool:
@@ -4484,8 +4551,57 @@ def start_debug_dashboard() -> None:
     sys.stdout = _TeeStream(sys.stdout, lines, _debug_lock)
     sys.stderr = _TeeStream(sys.stderr, lines, _debug_lock, prefix="[stderr] ")
 
+    def _captures_html() -> str:
+        """The last image the AI got from each camera (see _debug_captures),
+        left to right as the robot sees the world, each captioned with its
+        direction and how long ago it was taken."""
+        with _debug_captures_lock:
+            taken = {idx: t for idx, (_, t) in _debug_captures.items()}
+        if not taken:
+            return "<div id=cams><i>No camera captures yet.</i></div>"
+
+        def _order(idx: int) -> float:
+            angle = CAMERA_ANGLES_DEG.get((CAMERA_DIRECTIONS.get(idx) or "").strip().lower())
+            return -angle if angle is not None else 1e9
+
+        now = time.time()
+        figs = []
+        for idx in sorted(taken, key=_order):
+            age = now - taken[idx]
+            ago = f"{age:.0f} s ago" if age < 120 else f"{age / 60:.0f} min ago"
+            stale = " class=stale" if age > 10 else ""
+            # The capture time in the URL lets the browser keep using its
+            # cached copy until this camera takes a new picture.
+            figs.append(
+                f"<figure{stale}><img src='/camera/{idx}.jpg?t={int(taken[idx] * 1000)}' "
+                f"width=320 height=240 alt='camera {idx}'>"
+                f"<figcaption>{_esc(_camera_label(idx))} — {ago}</figcaption></figure>"
+            )
+        return "<div id=cams>" + "".join(figs) + "</div>"
+
     class _Handler(http.server.BaseHTTPRequestHandler):
+        def _send(self, code: int, ctype: str, payload: bytes, cache: str = "no-store") -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", cache)
+            self.end_headers()
+            self.wfile.write(payload)
+
         def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            m = re.fullmatch(r"/camera/(\d+)\.jpg", path)
+            if m:
+                with _debug_captures_lock:
+                    got = _debug_captures.get(int(m.group(1)))
+                if got is None:
+                    self._send(404, "text/plain", b"no capture from that camera yet")
+                else:
+                    self._send(200, "image/jpeg", got[0], cache="max-age=3600")
+                return
+            if path not in ("/", "/index.html"):
+                self._send(404, "text/plain", b"not found")
+                return
             with _debug_lock:
                 status = dict(_debug_status)
                 body_lines = list(lines)
@@ -4501,18 +4617,19 @@ def start_debug_dashboard() -> None:
                 "#status{background:#222;padding:.6em 1em;margin-bottom:1em;border-radius:6px}"
                 ".k{color:#7fd7ff}.v{color:#fff;font-weight:bold}"
                 "pre{white-space:pre-wrap;word-break:break-word}"
+                "#cams{display:flex;flex-wrap:wrap;gap:.8em;margin-bottom:1em}"
+                "figure{margin:0;background:#222;padding:.4em;border-radius:6px}"
+                "figure img{display:block;width:320px;height:240px;object-fit:contain;background:#000}"
+                "figcaption{color:#7fd7ff;padding-top:.3em}"
+                "figure.stale{opacity:.55}"
                 "</style></head><body>"
                 "<h2>Sparky Debug Dashboard</h2>"
                 f"<div id=status>{status_html or 'starting…'}</div>"
+                f"{_captures_html()}"
                 f"<pre>{log_html}</pre>"
                 "</body></html>"
             )
-            payload = html.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            self._send(200, "text/html; charset=utf-8", html.encode("utf-8"))
 
         def log_message(self, fmt, *args) -> None:
             pass   # don't feed our own HTTP access log back into the tee
@@ -4561,6 +4678,30 @@ def _publish_debug_service() -> None:
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
+def _set_speaker_volume() -> None:
+    """Set the speaker volume with SPEAKER_VOLUME_CMD, as was done by hand
+    before every run. Never fatal: if amixer or the speaker is missing, say
+    so and carry on at whatever volume it's at."""
+    import shutil
+    import subprocess
+    if not SPEAKER_VOLUME_CMD:
+        return
+    shown = " ".join(SPEAKER_VOLUME_CMD)
+    if shutil.which(SPEAKER_VOLUME_CMD[0]) is None:
+        print(f"Volume → not set: {SPEAKER_VOLUME_CMD[0]} isn't installed ({shown})")
+        return
+    try:
+        r = subprocess.run(SPEAKER_VOLUME_CMD, capture_output=True, text=True, timeout=5)
+    except Exception as e:
+        print(f"Volume → not set: {e} ({shown})")
+        return
+    if r.returncode == 0:
+        print(f"Volume → {shown}")
+    else:
+        why = (r.stderr or r.stdout).strip().splitlines()
+        print(f"Volume → not set: {why[0] if why else f'exit code {r.returncode}'} ({shown})")
+
+
 def main() -> None:
     start_debug_dashboard()
 
@@ -4599,6 +4740,7 @@ def main() -> None:
 
     print(f"Mic    → {in_name}")
     print(f"Output → {out_name}")
+    _set_speaker_volume()
     if camera_indices:
         print(f"Camera → {len(camera_indices)} detected (enabled): "
               f"{', '.join(_camera_label(i) for i in camera_indices)}")
