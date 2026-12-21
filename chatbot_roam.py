@@ -4071,63 +4071,108 @@ def _latest_user_text(history: list[dict]) -> str:
     return ""
 
 
+# The pre-move check for drive commands from a conversation (see
+# _drive_with_sensor_check). Its own short prompt rather than the chat
+# personality: the answer is one move word, like the navigator's. It used to
+# have to repeat the drive_robot call to approve it, and when the model
+# answered in words instead ("I've started the 90 degree left turn") that
+# counted as a refusal — and the chat model then told the person the turn
+# was done when the robot hadn't moved.
+_DRIVE_CHECK_SYSTEM_PROMPT = (
+    "You are the safety check for a mobile robot on a swerve drive base. A person "
+    "talking to the robot asked it to move, and the move it chose is about to run. "
+    "You see its cameras, front laser and gyro right now. Approve the move unless "
+    "the cameras show it would hit something or it clearly isn't what the person "
+    "asked for. "
+    "forward drives about one meter straight ahead; the laser stops it "
+    f"automatically under {ROAM_LASER_STOP_M:.0f} m, so only refuse forward if the "
+    "cameras show an obstacle the laser could miss (off to the side, low, thin). "
+    "rotate_left_<degrees> / rotate_right_<degrees> turn in place without driving "
+    "anywhere: something close ahead, like a wall, is NOT a reason to refuse a turn "
+    "— turning away from it is usually exactly right. "
+    "Answer with only one move word — no explanation, no punctuation: the move as "
+    "asked to approve it, a different listed move if the asked one is unsafe and "
+    "that one isn't, or stop to not move at all."
+)
+
+
 def _drive_with_sensor_check(
     client: OpenAI, system_prompt: str, history: list[dict], args: dict,
 ) -> str:
-    """Run a drive_robot call the chat LLM made — but only after showing it
-    a fresh camera image, gyro and laser reading and letting it confirm or
-    change the move. The chat LLM otherwise decides to drive from the
+    """Run a drive_robot call the chat LLM made — but only after a check that
+    sees a fresh camera image, gyro and laser reading and can approve, change
+    or stop the move. The chat LLM otherwise decides to drive from the
     conversation alone, without having looked; this makes every chat drive
-    decision as informed as the navigator's. Costs one extra LLM call per
-    move, and nothing when the conversation doesn't involve driving."""
-    import json as _json
-    if args.get("direction", "stop") == "stop":
+    decision as informed as the navigator's. Costs one short extra LLM call
+    per move (a one-word answer, see _DRIVE_CHECK_SYSTEM_PROMPT), and nothing
+    when the conversation doesn't involve driving. *system_prompt* is unused
+    (the check has its own) and kept for the caller.
+
+    Whatever the outcome, the result says plainly whether the robot moved, so
+    the chat model can't report a move that didn't happen."""
+    direction = args.get("direction", "stop")
+    if direction == "stop":
         return _tool_drive_robot("stop")   # stopping never needs a look first
+    if direction not in ("forward", "rotate_left", "rotate_right"):
+        return _tool_drive_robot(direction, args.get("degrees"))   # unknown: let it explain
     block = _robot_drive_block()
     if block:
         return f"Didn't move: {block}."
     snap = _sensor_snapshot()
     if snap is None:
-        return ("Didn't move: no camera image is available, and I never drive "
-                "without looking first.")
+        return ("You did NOT move: no camera image is available, and the robot never "
+                "drives without looking first.")
     images, sensors = snap
-    asked = _latest_user_text(history)
+
+    degrees = args.get("degrees") if args.get("degrees") in _TURN_DEGREE_CHOICES else 90
+    asked_word = direction if direction == "forward" else f"{direction}_{degrees}"
+    moves = (["forward"]
+             + [f"rotate_{side}_{d}" for side in ("left", "right") for d in _TURN_DEGREE_CHOICES]
+             + ["stop"])
+    person = _latest_user_text(history)
+    t0 = time.monotonic()
     try:
         resp = client.chat.completions.create(
             model=LLM_MODEL,
             messages=[
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": _DRIVE_CHECK_SYSTEM_PROMPT},
                 {"role": "user", "content": [
                     *images,
                     {"type": "text", "text": (
-                        "(Automatic pre-move check — not from the person.) "
-                        f"The person said: \"{asked}\". In response you called "
-                        f"drive_robot({_json.dumps(args)}). Before it runs, this "
-                        f"is what you sense right now:\n{sensors}\n"
-                        "Make the drive_robot call you actually want given this — "
-                        "the same one if it's still right — or make no call if "
-                        "moving isn't safe or isn't what they asked. At most ONE call."
+                        f"The person said: \"{person}\". The move about to run: "
+                        f"{asked_word}.\n{sensors}\n"
+                        f"Answer {asked_word} to approve it. "
+                        + _nav_moves_prompt(moves)
                     )},
                 ]},
             ],
-            tools=[DRIVE_ROBOT_TOOL],
-            tool_choice="auto",
-            max_tokens=300,
+            max_tokens=ROAM_NAV_MAX_TOKENS,
+            temperature=0.0,
             timeout=ROAM_NAV_LLM_TIMEOUT,
             extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
     except Exception as exc:
-        return f"Didn't move: the pre-move sensor check failed ({exc})."
+        return f"You did NOT move: the pre-move sensor check failed ({exc})."
     msg = resp.choices[0].message
-    for final in _drive_calls(msg)[:1]:
-        print(f"[Chat drive after sensor check: drive_robot({final})]", flush=True)
-        result = _tool_drive_robot(final.get("direction", "stop"), final.get("degrees"))
-        changed = "" if final == args else f" (changed the move to {_json.dumps(final)})"
-        return f"Checked the camera, gyro and laser first{changed}. {result}"
-    reason = re.sub(r"\s+", " ", _strip_think(msg.content or "")).strip()[:200]
-    print(f"[Chat drive cancelled after sensor check] {reason}", flush=True)
-    return ("Didn't move: after checking the camera, gyro and laser, decided not to."
-            + (f" {reason}" if reason else ""))
+    answer = re.sub(r"\s+", " ", _strip_think(msg.content or "")).strip()
+    final = _nav_parse_move(msg)
+    print(f"[Chat drive check: asked {asked_word}, check answered {answer[:40]!r} "
+          f"in {time.monotonic() - t0:.2f} s]", flush=True)
+
+    if final is None or final.get("direction") not in ("forward", "rotate_left", "rotate_right", "stop"):
+        return ("You did NOT move: the pre-move sensor check gave no usable answer. "
+                "Tell the person you didn't move; they can ask again.")
+    if final["direction"] == "stop":
+        return ("You did NOT move: after looking at the camera, gyro and laser, the "
+                "pre-move check judged it unsafe. Tell the person you didn't move.")
+    if final["direction"] != "forward" and final.get("degrees") not in _TURN_DEGREE_CHOICES:
+        final["degrees"] = degrees if final["direction"] == direction else 90
+    final.pop("observation", None)
+    word = (final["direction"] if final["direction"] == "forward"
+            else f"{final['direction']}_{final['degrees']}")
+    changed = "" if word == asked_word else f" The check changed the move to {word}."
+    result = _tool_drive_robot(final["direction"], final.get("degrees"))
+    return f"Checked the camera, gyro and laser first.{changed} {result}"
 
 
 def _spark_health() -> str:
