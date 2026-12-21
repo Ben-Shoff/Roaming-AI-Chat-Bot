@@ -1,6 +1,17 @@
 # Plan: roam without stopping between decisions
 
-Status: plan only — nothing here is implemented yet.
+Status: implemented on branch `continuous-motion` (`_MotionController` in
+`chatbot_roam.py`, switched by `ROAM_CONTINUOUS`); not yet tested on the
+robot. Differences from the plan below:
+
+- Chat drive commands don't carry an owner: the navigator is already paused
+  whenever someone's talking, so `_tool_drive_robot` just stops the
+  controller before a chat move, and chat turns use the controller's gyro
+  turn. Chat forward moves stay the bounded 2 s move.
+- When the front camera says forward is blocked, the robot stops at once,
+  before the side cameras are checked, instead of rolling on its last lease.
+- `deploy.sh` now syntax-checks the Python on the Spark and puts the previous
+  version back if it fails.
 
 ## Why the robot stops now
 

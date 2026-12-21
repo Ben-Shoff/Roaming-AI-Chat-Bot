@@ -64,6 +64,15 @@ tar -cf - "${FILES[@]}" | ssh "${SSH_OPTS[@]}" "$SPARK" "
   sed -i 's/\r\$//' ${FILES[*]}
   chmod +x run.sh setup.sh chatbot_roam.py chatbot.py
   echo \"  Previous versions backed up to ~/$SPARK_DIR/\$backup\"
+  # Syntax-check the Python before anything runs it (the laptop this is
+  # deployed from may not have Python). On an error, put the previous
+  # version back so the robot is left with code that at least starts.
+  if ! python3 -m py_compile chatbot_roam.py chatbot.py; then
+    echo '  Python syntax error (above) — restored the previous version.' >&2
+    cp -p \$backup/* . 2>/dev/null || true
+    exit 1
+  fi
+  echo '  Python syntax check passed.'
 "
 echo "Deployed."
 
