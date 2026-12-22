@@ -990,7 +990,8 @@ def wait_for_wake_word(
 
     If timeout_sec is set, returns None after that many seconds of waiting
     without the wake phrase being heard. If abort_check is set, it is polled
-    (~every 0.5 s) while idle and returns None as soon as it returns True.
+    all the time, even mid-utterance, and returns None as soon as it returns
+    True, dropping whatever was being said.
     """
     q: queue.Queue[bytes] = queue.Queue()
 
@@ -1022,9 +1023,9 @@ def wait_for_wake_word(
             # Checked every loop iteration (not just on an empty queue) since
             # the input stream continuously delivers frames, so q.get() rarely
             # times out — abort_check/timeout would otherwise almost never run.
+            if abort_check is not None and abort_check():
+                return None
             if not in_speech:
-                if abort_check is not None and abort_check():
-                    return None
                 if timeout_sec is not None and (time.time() - start_time) > timeout_sec:
                     return None
 
@@ -3669,6 +3670,11 @@ def roam_main(
     # never left forgotten for longer than that one exchange takes.
     conversing = threading.Event()
     stop_event = threading.Event()
+    # Set while the explore thread greets someone it stopped for, until
+    # conversation mode is on. The main thread stops its wake-word listener
+    # meanwhile: left running, it heard the greeting and then the person's
+    # first sentence, and dropped it for not containing "hey sparky".
+    greeting = threading.Event()
 
     # The navigator stays hands-off for the whole conversation — from when it
     # stops for a person it sees, or someone says "hey sparky", until
@@ -3742,10 +3748,14 @@ def roam_main(
                 # needing the wake word. Greet *before* switching modes
                 # so the main thread isn't already free-listening and
                 # doesn't transcribe the greeting as if a person said it.
-                speak(f"Hello. I'm {personality_name}. Let's chat.",
-                      out_dev, voice_name, rvc_model)
-                last_engaged = time.time()
-                conversation_mode = True
+                greeting.set()
+                try:
+                    speak(f"Hello. I'm {personality_name}. Let's chat.",
+                          out_dev, voice_name, rvc_model)
+                    last_engaged = time.time()
+                    conversation_mode = True
+                finally:
+                    greeting.clear()
                 print("[Conversation mode ON — stopped for a person]", flush=True)
                 _debug_set_status(state="talking")
 
@@ -3792,8 +3802,12 @@ def roam_main(
                 # first time after each conversation — it used to fill half
                 # the debug page.
                 inline = wait_for_wake_word(in_dev, vad, whisper, timeout_sec = 1,
+                                            abort_check=lambda: greeting.is_set() or conversation_mode,
                                             announce=not wake_announced)
                 wake_announced = True
+                # Start listening for the person the moment the greeting ends.
+                while greeting.is_set():
+                    time.sleep(0.02)
                 if inline is None:
                     text = ""   # nothing heard this second — listen again
                 else:
@@ -4096,27 +4110,60 @@ _DRIVE_CHECK_SYSTEM_PROMPT = (
     "that one isn't, or stop to not move at all."
 )
 
+# The strip of floor a one-meter forward move may cover, as fractions of the
+# front image's width and height, clockwise from the far left corner. The far
+# edge is an estimate, set a little nearer than a wall that the laser read as
+# out of range (over about 2 m), whose base showed at height 0.57. Redo it if
+# the front camera is moved or tilted.
+_FORWARD_PATH_OUTLINE = ((0.285, 0.62), (0.715, 0.62), (1.0, 1.0), (0.0, 1.0))
+
 # The same check for a forward move, which only asks whether the floor right
-# ahead is clear. It isn't told what the person said: with that included, the
-# general prompt above refused the same open floor or not depending on how the
-# request was phrased ("Go forward" was refused, "Drive forward please" wasn't).
+# ahead is clear. That floor is outlined on the image (_outline_forward_path):
+# described in words only, the model refused for anything visible straight
+# ahead, like the person who asked standing two meters back. It isn't told
+# what the person said, because the answer then depended on the phrasing, or
+# given the laser reading, whose warnings made it refuse clear floor; the laser
+# limit is enforced in code (_tool_drive_robot).
 _FORWARD_CHECK_SYSTEM_PROMPT = (
     "You are the safety check for a mobile robot. It is about to drive about one "
-    "meter straight ahead, and you see its front camera, front laser and gyro right "
-    "now. Decide whether that one meter is clear. "
-    "The camera is mounted low and looks slightly down: the floor the robot is about "
-    "to drive over is the lower middle part of the image. "
-    "Answer forward if that floor is clear. Things further away, or off to the left "
-    "or right with clear floor in between, are NOT a reason to refuse: the robot "
-    "stops well before them. "
-    "Answer stop if something stands in that floor area or fills the view close "
-    "ahead (a wall, panel, furniture, a person, a cable, a low or thin object the "
-    "laser could miss), if there's a drop or stairs, or if the image is too dark or "
-    "blurred to tell. "
+    "meter straight ahead, and you see its front camera right now. Decide whether "
+    "that one meter is clear. "
+    "The red outline drawn on the image marks the strip of floor the robot may drive "
+    "over. Answer forward if the floor inside the red outline is empty. Only what is "
+    "inside the outline matters: walls, furniture or people beyond its far edge or "
+    "beside it are further away than the robot will drive, and are NOT a reason to "
+    "refuse. "
+    "Answer stop if anything stands on, lies on or hangs over the floor inside the "
+    "outline (furniture, a wheel, a person's feet, a box, a cable, any low or thin "
+    "object the laser could miss), if there's a drop or stairs there, or if the image "
+    "is too dark or blurred to tell. "
     f"The laser also stops the robot automatically under {ROAM_LASER_STOP_M:.0f} m, "
     "but only for what its narrow beam hits. "
     "Answer with only one word, forward or stop — no explanation, no punctuation."
 )
+
+
+def _outline_forward_path(images: list, front_idx: int) -> list:
+    """The front camera's image parts (from _sensor_snapshot) with the floor
+    ahead outlined in red. The outlined image is also what the debug page
+    shows, since it's what the model saw."""
+    import base64
+    import cv2
+    out = []
+    for part in images:
+        if part.get("type") == "image_url":
+            raw = base64.b64decode(part["image_url"]["url"].split(",", 1)[1])
+            img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+            h, w = img.shape[:2]
+            corners = np.array([[round(x * (w - 1)), round(y * (h - 1))]
+                                for x, y in _FORWARD_PATH_OUTLINE], np.int32)
+            cv2.polylines(img, [corners], True, (0, 0, 255), max(2, round(w / 213)))
+            jpeg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
+            _debug_note_capture(front_idx, jpeg)
+            part = {"type": "image_url", "image_url": {
+                "url": f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode()}"}}
+        out.append(part)
+    return out
 
 
 def _drive_with_sensor_check(
@@ -4144,9 +4191,12 @@ def _drive_with_sensor_check(
         return f"Didn't move: {block}."
     # Forward is judged on the front camera alone, like the navigator does:
     # shown the side views too, the check refused open floor because of things
-    # beside the robot. Turns get every camera.
-    forward = direction == "forward"
-    snap = _sensor_snapshot(_camera_indices_for({"front"}) if forward else None)
+    # beside the robot. Turns get every camera, and so does forward if no
+    # camera is calibrated as the front one.
+    front = [i for i in _camera_indices_for({"front"})
+             if CAMERA_DIRECTIONS.get(i, "").strip().lower() == "front"][:1]
+    forward = direction == "forward" and bool(front)
+    snap = _sensor_snapshot(front if forward else None)
     if snap is None:
         return ("You did NOT move: no camera image is available, and the robot never "
                 "drives without looking first.")
@@ -4164,8 +4214,9 @@ def _drive_with_sensor_check(
     earlier = ("Earlier the person said: " + "; ".join(f'"{t}"' for t in said[:-1]) + ". "
                if said[:-1] else "")
     if forward:
+        images = _outline_forward_path(images, front[0])
         check_prompt = _FORWARD_CHECK_SYSTEM_PROMPT
-        request = f"The move about to run: forward.\n{sensors}\n"
+        request = "The move about to run: forward.\n"
     else:
         check_prompt = _DRIVE_CHECK_SYSTEM_PROMPT
         request = (f"{earlier}The person just said: \"{said[-1]}\". The move about to run: "
