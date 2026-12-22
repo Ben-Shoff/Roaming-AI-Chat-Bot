@@ -182,7 +182,7 @@ TOOLS = [
                             "Which camera to view — a direction like 'front', "
                             "'left', or 'right' if the cameras have been "
                             "calibrated with directions. Omit this to use the "
-                            "default camera."
+                            "front camera."
                         ),
                     },
                 },
@@ -2704,10 +2704,11 @@ def _camera_report() -> list[str]:
 
 
 def _find_camera_index() -> Optional[int]:
-    """Return the first connected camera's device index, or None if none are
-    connected. For callers that only need a single (primary/front) camera —
-    see _find_camera_indices() for the full set."""
-    indices = _find_camera_indices()
+    """Return the front camera's device index (the first connected camera if
+    none is calibrated as front), or None if none are connected. For callers
+    that only need a single camera — see _find_camera_indices() for the full
+    set."""
+    indices = _camera_indices_for({"front"})
     return indices[0] if indices else None
 
 
@@ -2966,7 +2967,7 @@ def _warm_up_camera(cap, max_frames: int = 60, max_seconds: float = 2.5) -> None
 
 
 def _capture_camera_frame(warmup_frames: int = 2) -> Optional[tuple[bytes, str]]:
-    """Capture one JPEG frame from the primary (first-detected) camera.
+    """Capture one JPEG frame from the front camera (see _find_camera_index).
     Returns (raw_jpeg_bytes, base64_string) or None if no camera is available."""
     import cv2, base64
     device_idx = _find_camera_index()
@@ -3031,7 +3032,7 @@ def _capture_camera_frames(
 def _resolve_camera_index(camera: Optional[str]) -> tuple[Optional[int], Optional[str]]:
     """Resolve a user-facing camera selector — a direction label like
     'front'/'left' (only meaningful once calibrated), a raw device index as
-    a string, or None/empty for the default (primary) camera — to an
+    a string, or None/empty for the default (front) camera — to an
     actual connected device index.
 
     Returns (index, error_message): index is None and error_message is set
@@ -3043,7 +3044,7 @@ def _resolve_camera_index(camera: Optional[str]) -> tuple[Optional[int], Optiona
         return None, "No cameras are connected."
 
     if not camera or not camera.strip():
-        return indices[0], None
+        return _find_camera_index(), None
 
     key = camera.strip().lower()
 
@@ -4064,11 +4065,11 @@ def _sensor_snapshot(indices: Optional[list[int]] = None) -> Optional[tuple[list
     return images, text
 
 
-def _latest_user_text(history: list[dict]) -> str:
-    for m in reversed(history):
-        if m.get("role") == "user" and isinstance(m.get("content"), str):
-            return m["content"]
-    return ""
+def _recent_user_texts(history: list[dict], count: int) -> list[str]:
+    """The last *count* things the person said, oldest first."""
+    texts = [m["content"] for m in history
+             if m.get("role") == "user" and isinstance(m.get("content"), str)]
+    return texts[-count:]
 
 
 # The pre-move check for drive commands from a conversation (see
@@ -4095,6 +4096,28 @@ _DRIVE_CHECK_SYSTEM_PROMPT = (
     "that one isn't, or stop to not move at all."
 )
 
+# The same check for a forward move, which only asks whether the floor right
+# ahead is clear. It isn't told what the person said: with that included, the
+# general prompt above refused the same open floor or not depending on how the
+# request was phrased ("Go forward" was refused, "Drive forward please" wasn't).
+_FORWARD_CHECK_SYSTEM_PROMPT = (
+    "You are the safety check for a mobile robot. It is about to drive about one "
+    "meter straight ahead, and you see its front camera, front laser and gyro right "
+    "now. Decide whether that one meter is clear. "
+    "The camera is mounted low and looks slightly down: the floor the robot is about "
+    "to drive over is the lower middle part of the image. "
+    "Answer forward if that floor is clear. Things further away, or off to the left "
+    "or right with clear floor in between, are NOT a reason to refuse: the robot "
+    "stops well before them. "
+    "Answer stop if something stands in that floor area or fills the view close "
+    "ahead (a wall, panel, furniture, a person, a cable, a low or thin object the "
+    "laser could miss), if there's a drop or stairs, or if the image is too dark or "
+    "blurred to tell. "
+    f"The laser also stops the robot automatically under {ROAM_LASER_STOP_M:.0f} m, "
+    "but only for what its narrow beam hits. "
+    "Answer with only one word, forward or stop — no explanation, no punctuation."
+)
+
 
 def _drive_with_sensor_check(
     client: OpenAI, system_prompt: str, history: list[dict], args: dict,
@@ -4104,7 +4127,8 @@ def _drive_with_sensor_check(
     or stop the move. The chat LLM otherwise decides to drive from the
     conversation alone, without having looked; this makes every chat drive
     decision as informed as the navigator's. Costs one short extra LLM call
-    per move (a one-word answer, see _DRIVE_CHECK_SYSTEM_PROMPT), and nothing
+    per move (a one-word answer, see _DRIVE_CHECK_SYSTEM_PROMPT
+    and _FORWARD_CHECK_SYSTEM_PROMPT), and nothing
     when the conversation doesn't involve driving. *system_prompt* is unused
     (the check has its own) and kept for the caller.
 
@@ -4118,7 +4142,11 @@ def _drive_with_sensor_check(
     block = _robot_drive_block()
     if block:
         return f"Didn't move: {block}."
-    snap = _sensor_snapshot()
+    # Forward is judged on the front camera alone, like the navigator does:
+    # shown the side views too, the check refused open floor because of things
+    # beside the robot. Turns get every camera.
+    forward = direction == "forward"
+    snap = _sensor_snapshot(_camera_indices_for({"front"}) if forward else None)
     if snap is None:
         return ("You did NOT move: no camera image is available, and the robot never "
                 "drives without looking first.")
@@ -4126,24 +4154,31 @@ def _drive_with_sensor_check(
 
     degrees = args.get("degrees") if args.get("degrees") in _TURN_DEGREE_CHOICES else 90
     asked_word = direction if direction == "forward" else f"{direction}_{degrees}"
-    moves = (["forward"]
+    # No swapping forward for a turn: the sides aren't in view.
+    moves = ["forward", "stop"] if forward else (
+             ["forward"]
              + [f"rotate_{side}_{d}" for side in ("left", "right") for d in _TURN_DEGREE_CHOICES]
              + ["stop"])
-    person = _latest_user_text(history)
+    # A few turns back, so "try that again" comes with what "that" was.
+    said = _recent_user_texts(history, 3) or [""]
+    earlier = ("Earlier the person said: " + "; ".join(f'"{t}"' for t in said[:-1]) + ". "
+               if said[:-1] else "")
+    if forward:
+        check_prompt = _FORWARD_CHECK_SYSTEM_PROMPT
+        request = f"The move about to run: forward.\n{sensors}\n"
+    else:
+        check_prompt = _DRIVE_CHECK_SYSTEM_PROMPT
+        request = (f"{earlier}The person just said: \"{said[-1]}\". The move about to run: "
+                   f"{asked_word}.\n{sensors}\nAnswer {asked_word} to approve it. ")
     t0 = time.monotonic()
     try:
         resp = client.chat.completions.create(
             model=LLM_MODEL,
             messages=[
-                {"role": "system", "content": _DRIVE_CHECK_SYSTEM_PROMPT},
+                {"role": "system", "content": check_prompt},
                 {"role": "user", "content": [
                     *images,
-                    {"type": "text", "text": (
-                        f"The person said: \"{person}\". The move about to run: "
-                        f"{asked_word}.\n{sensors}\n"
-                        f"Answer {asked_word} to approve it. "
-                        + _nav_moves_prompt(moves)
-                    )},
+                    {"type": "text", "text": request + _nav_moves_prompt(moves)},
                 ]},
             ],
             max_tokens=ROAM_NAV_MAX_TOKENS,
@@ -4170,6 +4205,9 @@ def _drive_with_sensor_check(
     final.pop("observation", None)
     word = (final["direction"] if final["direction"] == "forward"
             else f"{final['direction']}_{final['degrees']}")
+    if word not in moves:
+        return (f"You did NOT move: the pre-move sensor check answered {word}, which "
+                "wasn't one of the choices. Tell the person you didn't move.")
     changed = "" if word == asked_word else f" The check changed the move to {word}."
     result = _tool_drive_robot(final["direction"], final.get("degrees"))
     return f"Checked the camera, gyro and laser first.{changed} {result}"
